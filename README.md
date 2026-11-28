@@ -6,7 +6,7 @@ VIctory runs an Xbox Series title on Windows using Direct3D 12 and game files yo
 
 In this open-water scene facing the bridge, the frame rate held steady at around **10 FPS** on the GTX 1080 Ti with HLX FSR 4 enabled.
 
-**Test machine:** Windows 11, Intel Core i5-12400, GTX 1080 Ti 11 GB, 12 GB DDR5.
+**Test machine:** Windows 11, Intel Core i5-12400, GTX 1080 Ti 11 GB, 16 GB DDR5.
 ![Gameplay on a GTX 1080 Ti showing a boat facing a bridge, sunlight reflected on the water, and the minimap in the lower left](docs/gtx-1080-ti-boat.png)
 ## Reference projects
 
