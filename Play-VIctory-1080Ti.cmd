@@ -98,6 +98,8 @@ if not exist "%VICTORY_GAME_DIR%\game_scarlett_master.exe" (
 )
 
 rem --- Locate runner binary (prefer local release build with 1080 Ti patches) ---
+rem Windows 10 needs an app-local D3D12 runtime for SM 6.6 descriptor heaps.
+for /f "tokens=3 delims=." %%B in ('ver') do if %%B LSS 22000 goto :win10_runner
 set "runner=%~dp0target\release\victory.exe"
 if not exist "%runner%" set "runner=%~dp0target\diag\victory.exe"
 if not exist "%runner%" set "runner=%~dp0victory-3d-rtx-pareto-residency.exe"
@@ -106,7 +108,24 @@ if not exist "%runner%" (
   echo   cargo build --release --locked -p victory 1>&2
   exit /b 2
 )
+goto :runner_ready
 
+:win10_runner
+rem Older conhost windows can print the ANSI escape bytes literally.
+if not defined NO_COLOR set "NO_COLOR=1"
+if not exist "%SystemRoot%\System32\D3D12Core.dll" (
+  echo [ERROR] Install Windows 10 updates to enable the DirectX 12 Agility SDK loader. 1>&2
+  exit /b 2
+)
+set "win10dir=%~dp0target\x86_64-pc-windows-msvc\win10"
+set "runner=%win10dir%\victory.exe"
+if not exist "%runner%" goto :build_win10
+if exist "%win10dir%\D3D12\D3D12Core.dll" goto :runner_ready
+:build_win10
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\build-win10.ps1"
+if errorlevel 1 exit /b 2
+
+:runner_ready
 rem --- Explicit GPU binding & dedicated cache directory ---
 if not defined VICTORY_GPU set "VICTORY_GPU=1080"
 if not defined VICTORY_CACHE_DIR set "VICTORY_CACHE_DIR=M:\HelixSR-3.4.1\cache"

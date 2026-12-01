@@ -81,3 +81,6 @@ codegen-units = 1
 # kept in its own folder so it does not evict the plain release build.
 [profile.diag]
 inherits = "release"
+
+[profile.win10]
+inherits = "release"

@@ -18,6 +18,21 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
+// The Windows D3D12 loader reads these two data exports from the main EXE.
+// A reference to a fixed-size array is a thin pointer to the NUL-terminated path.
+#[cfg(all(
+    feature = "agility",
+    windows,
+    target_env = "msvc",
+    target_arch = "x86_64"
+))]
+mod agility {
+    #[unsafe(no_mangle)]
+    pub static D3D12SDKVersion: u32 = 615;
+    #[unsafe(no_mangle)]
+    pub static D3D12SDKPath: &[u8; 9] = b".\\D3D12\\\0";
+}
+
 #[derive(Parser)]
 #[command(
     name = "victory",
