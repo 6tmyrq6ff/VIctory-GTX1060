@@ -65,6 +65,9 @@ pub(crate) enum Role {
     /// Writes the title's reflections for the last time in a frame
     /// (`CS_UpdateHistory`, UAV `(1, 40)`).
     Reflect,
+    /// Writes transparent surfaces & indoor air dust light
+    /// (`CS_SpatialFilterAlpha`, UAV `(1, 24)`, ported from ProjectLeonida/mandy).
+    Alpha,
     /// Gives the reflection rays that found nothing the sky's light
     /// (`CS_RayMiss_<8hex>_`, before `CS_ResolveScreenSpace`).
     Miss,
@@ -99,6 +102,8 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
         Some(Role::Air)
     } else if has(b"CS_UpdateHistory") {
         Some(Role::Reflect)
+    } else if has(b"CS_SpatialFilterAlpha") {
+        Some(Role::Alpha)
     } else if is_miss(container) {
         Some(Role::Miss)
     } else {
@@ -114,15 +119,31 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
 /// root parameter and place in its table, in dwords.
 pub(crate) const LIGHT: (u8, u32) = (1, 176);
 pub(crate) const DEPTH: (u8, u32) = (0, 464);
+/// Alternate depth slot used by some `CS_ScreenProbes_TemporalResolve_*`
+/// variants when [`DEPTH`] binds the stencil plane (`VICTORY_AMBIENT_TRUE_DEPTH=1`,
+/// ported from `ProjectLeonida/mandy` `32602874`).
+pub(crate) const TRUE_DEPTH: (u8, u32) = (0, 688);
 pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 pub(crate) const AIR: (u8, u32) = (1, 32);
 pub(crate) const REFLECTIONS: (u8, u32) = (1, 40);
+/// Where `CS_SpatialFilterAlpha` writes transparent/dust volumetric light
+/// (`R11G11B10_FLOAT` 3D volume, ported from ProjectLeonida/mandy).
+pub(crate) const ALPHA: (u8, u32) = (1, 24);
 pub(crate) const MISS_LIGHT: (u8, u32) = (1, 104);
 pub(crate) const MISS_DEPTH: (u8, u32) = (0, 1000);
 /// The miss program's first root constant: which surfaces its rays are of.
 pub(crate) const MISS_OPAQUE: u32 = 0;
 pub(crate) const MISS_ALPHA: u32 = 1;
 pub(crate) const MISS_WATER: u32 = 2;
+
+/// Whether `Role::Resolve` checks [`TRUE_DEPTH`] `(0, 688)` before [`DEPTH`]
+/// `(0, 464)` (`VICTORY_AMBIENT_TRUE_DEPTH=1`; off by default since `draw.rs`
+/// also automatically resolves the companion depth plane when [`DEPTH`] is a
+/// stencil view).
+pub(crate) fn true_depth() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_TRUE_DEPTH").is_some_and(|v| v == "1"))
+}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Set {
@@ -148,8 +169,9 @@ fn parse(set: &str) -> Set {
 }
 
 /// `VICTORY_AMBIENT_LEAST=<level>`: minimum indirect light floor (ported from
-/// `trustno1-coder/VIctory-NVIDIA` PR #475) so dark interiors and night shadows
-/// never crush to pure black while keeping the probe bound untouched.
+/// `trustno1-coder/VIctory-NVIDIA` PR #475) applied after the probe clamp so
+/// dark interiors and night shadows never crush to pure black without letting
+/// probe memory garbage through.
 fn least() -> f32 {
     static LEAST: OnceLock<f32> = OnceLock::new();
     *LEAST.get_or_init(|| parse_least(&std::env::var("VICTORY_AMBIENT_LEAST").unwrap_or_default()))
@@ -161,6 +183,46 @@ fn parse_least(set: &str) -> f32 {
         .ok()
         .filter(|v| v.is_finite() && *v > 0.0)
         .map_or(0.0, |v| v.min(4.0))
+}
+
+/// `VICTORY_AMBIENT_FLOOR=<level>`: warm crease-shaded diffuse fill floor
+/// applied to `found` before the title-probe clamp (ported from
+/// `ProjectLeonida/mandy` `c69d4284`, after `DoubleGhosty/cool_fox` `98c3333`).
+/// Keeps bounced-light areas under bridges, overhangs, and interiors legible
+/// while preserving depth crease shading (`open`).
+fn floor() -> f32 {
+    static FLOOR: OnceLock<f32> = OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        let v = parse_floor(&std::env::var("VICTORY_AMBIENT_FLOOR").unwrap_or_default());
+        if v > 0.0 {
+            tracing::info!(floor = v, "ambient estimate held at least at warm crease-shaded fill (VICTORY_AMBIENT_FLOOR)");
+        }
+        v
+    })
+}
+
+fn parse_floor(set: &str) -> f32 {
+    set.trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map_or(0.0, |v| v.min(4.0))
+}
+
+/// How many times the estimate the title's own resolve result may keep
+/// (`VICTORY_AMBIENT_MOST=<multiple>`, default `4.0`; `mandy` uses `2.0` on
+/// NVIDIA so bright outdoor probes do not blow out near windows/overhangs).
+fn most() -> f32 {
+    static MOST: OnceLock<f32> = OnceLock::new();
+    *MOST.get_or_init(|| parse_most(&std::env::var("VICTORY_AMBIENT_MOST").unwrap_or_default()))
+}
+
+fn parse_most(set: &str) -> f32 {
+    set.trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(4.0)
 }
 
 fn set() -> Set {
@@ -387,6 +449,29 @@ fn reflect() -> [f32; 2] {
     })
 }
 
+/// Cap on transparent-surface / dust volumetric light (`CS_SpatialFilterAlpha`,
+/// `VICTORY_AMBIENT_ALPHA=<multiple>`; unset or `0` leaves it untouched;
+/// `4` matches ProjectLeonida/mandy to remove white specks on glass/foliage/dust).
+fn parse_alpha(raw: &str) -> f32 {
+    raw.trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(0.0)
+}
+
+fn alpha() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let raw = std::env::var("VICTORY_AMBIENT_ALPHA").unwrap_or_default();
+        let value = parse_alpha(&raw);
+        if value > 0.0 {
+            tracing::info!(alpha = value, "transparent/dust light capped (VICTORY_AMBIENT_ALPHA)");
+        }
+        value
+    })
+}
+
 /// Strength and radius of the creases' shade.
 fn shade() -> [f32; 2] {
     static SET: OnceLock<[f32; 2]> = OnceLock::new();
@@ -485,7 +570,12 @@ void sample_sky(uint3 gtid : SV_GroupThreadID, uint gi : SV_GroupIndex) {
 "#;
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=19, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#if defined(PLACE) || defined(GATHER) || defined(RAISE) || defined(REFLECT)
+#define NEEDS_DEPTH
+#define RS "RootConstants(num32BitConstants=20, b0), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), DescriptorTable(SRV(t0))"
+#else
+#define RS "RootConstants(num32BitConstants=20, b0), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#endif
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -501,9 +591,8 @@ cbuffer Set : register(b0) {
     float near; float tan_y; uint width; uint height;
     float follow; float most; float air; uint mode;
     float jump; float fresh; float dt; float reflect_cap;
-    float reflect_floor; float once; float least;
+    float reflect_floor; float once; float least; float lowest;
 };
-Texture2D<float> depth : register(t0);
 // Cells: 0..CELLS surface radiance, CELLS slow mean (a = seconds since jump),
 // CELLS+1..2*CELLS+1 view-space positions, SKY_SLOT sky-dome ambient,
 // SKY_MEAN_SLOT raw sky mean, OUTDOOR_SLOT geometric outdoor coverage,
@@ -513,6 +602,8 @@ RWStructuredBuffer<float4> cells : register(u1);
 RWStructuredBuffer<float4> points : register(u2);
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 
+#ifdef NEEDS_DEPTH
+Texture2D<float> depth : register(t0);
 // The point seen at a texel, in metres from the eye (x right, y up, z away).
 float3 seen(int2 p, float2 size) {
     float d = depth.Load(int3(clamp(p, int2(0, 0), int2(size) - 1), 0));
@@ -520,6 +611,7 @@ float3 seen(int2 p, float2 size) {
     float2 ndc = (float2(p) + 0.5) / size * 2.0 - 1.0;
     return float3(ndc.x * tan_y * size.x / size.y * z, -ndc.y * tan_y * z, z);
 }
+#endif
 
 bool bad_rgb(float3 c) {
     return any((asuint(c) & 0x7f800000u) == 0x7f800000u);
@@ -691,6 +783,10 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     float far_boost = lerp(1.0, 8.0, sky_dir * saturate(far * 2.0));
     float cap = air * lerp(room_luma, local_luma * far_boost, max(far, sky_dir * 0.65));
     float3 c = scattered[at];
+    // Drop NaN/Inf air cells (ported from ProjectLeonida/mandy): any NaN in
+    // the volumetric scatter volume propagates along every view ray into the
+    // upscaler as black patches / a black sun.
+    if (bad_rgb(c)) { scattered[at] = float3(0.0, 0.0, 0.0); return; }
     float has = dot(c, LUMA);
     if (has > cap) scattered[at] = c * (cap / has);
 }
@@ -719,9 +815,9 @@ float3 sanitize_probe(float3 c) {
     float rb_min = min(c.r, c.b);
     // Filter magenta garbage probes left by uninitialized probe memory (Belobug a-publier).
     if (c.g < 0.68 * rb_min && hi > 0.02) return 0.0;
-    // Filter blue-violet probe garbage (VIctory-NVIDIA PR #29): natural sky
-    // keeps green above 0.4x blue and sunsets keep blue low, so neither is hit.
-    if (c.b > 2.5 * c.g && c.b > c.r && c.b > 0.02) return 0.0;
+    // Filter blue-violet probe garbage (VIctory-NVIDIA PR #29 / mandy fe612066):
+    // natural sky keeps green above 0.4x blue and sunsets keep blue low.
+    if (BLUE_DROP && c.b > 2.5 * c.g && c.b > c.r && c.b > 0.02) return 0.0;
     // Neutralize bright HDR pink/magenta-white probe leaks (temporally blended
     // magenta garbage + white sky light on floors/stairs) so they never glow neon pink.
     if (hi > 1.2 && c.g < 0.84 * rb_min) return float3(c.g, c.g, c.g) * 0.5;
@@ -729,6 +825,8 @@ float3 sanitize_probe(float3 c) {
     // staircase blocks indoors where G and B are near zero), while keeping
     // natural warm sunset light where the middle channel stays >= 15% of peak.
     if (mid < 0.12 * hi && hi > 0.04) return 0.0;
+    // Opt-in neon green probe garbage drop (`VICTORY_AMBIENT_GREEN=1`).
+    if (GREEN_DROP && c.g > 1.8 * max(c.r, c.b) && c.g > 0.05) return 0.0;
     return c;
 }
 #endif
@@ -913,6 +1011,11 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // skin stay legible without flattening directional shading.
     found = clamp(found, 0.30 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
+    found = bad_rgb(found) ? 0.0 : max(found, 0.0);
+    // Warm crease-shaded diffuse floor (`VICTORY_AMBIENT_FLOOR`, ported from
+    // ProjectLeonida/mandy c69d4284 / cool_fox 98c3333): keeps shaded bridge
+    // undersides, overhangs, and interiors legible while preserving crease AO.
+    found = max(found, float3(1.0, 0.98, 0.94) * lowest * open);
     // Physically-proportional outdoor sky-dome hemisphere bounce: keeps shaded
     // boat consoles, vehicles, and backlit characters cleanly lit with real
     // sky hue & exposure instead of black silhouettes, while strictly staying
@@ -927,8 +1030,8 @@ void raise(uint3 at : SV_DispatchThreadID) {
     }
     float3 was = sanitize_probe(unpack(light[p]));
     // What the title left counts as far as it can be true: the sky's full HDR
-    // light outdoors (no artificial 4.5 cap and no foreground keep_was erasure),
-    // not uninitialized 32x32 probe blocks. Uses `fresh` settling after cuts.
+    // light outdoors, not uninitialized 32x32 probe blocks. Uses `fresh` settling
+    // after cuts.
     float bound = fresh > 0.0 ? lerp(1.0, most, saturate(cells[CELLS].a / fresh)) : most;
     float top = max(dot(found, LUMA) * bound, 1e-6);
     float has = dot(was, LUMA);
@@ -938,7 +1041,11 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // and night shadows stay readable without letting violet probe memory through.
     float3 floor_light = float3(1.0, 0.98, 0.94) * least * open;
     if (least > 0.0 && dot(found, LUMA) < dot(floor_light, LUMA)) found = floor_light;
-    float3 now = max(was, found);
+    // Opt-in near-surface stale-probe mosaic suppression (`VICTORY_AMBIENT_NEAR=1`,
+    // ported from ProjectLeonida/mandy b0306ef4): near faces/hair take `found`,
+    // blending back to `max(was, found)` from 100 m to 250 m.
+    float far_off = NEAR_FOUND ? saturate((c.z - 100.0) / 150.0) : 1.0;
+    float3 now = lerp(found, max(was, found), far_off);
     light[p] = pack(now);
     if (once > 0.0) {
         // At the places the next keep reads, the share of the light that is
@@ -965,6 +1072,11 @@ void hold(uint3 at : SV_DispatchThreadID) {
     if (at.x >= width || at.y >= height) return;
     int2 p = int2(at.xy);
     float3 seen_there = sanitize_probe(unpack(light[p]));
+    // Pull hyper-saturated single-channel sky-miss/history colour leaks towards
+    // luminance (ported from ProjectLeonida/mandy `guard_reflect`).
+    float seen_y = dot(seen_there, LUMA);
+    float seen_peak = max(seen_there.r, max(seen_there.g, seen_there.b));
+    seen_there = lerp(seen_there, seen_y.xxx, saturate((seen_peak / max(seen_y, 1e-6) - 2.0) * 0.5));
     float4 sky_slot = cells[SKY_SLOT];
     float4 out_slot = cells[OUTDOOR_SLOT];
     float outdoor = out_slot.w > 0.5 ? out_slot.x : 0.0;
@@ -1022,6 +1134,8 @@ const SKY_SLOTS: u32 = 256;
 
 struct Pass {
     root: ID3D12RootSignature,
+    /// Root signature with the depth SRV table (`t0`) for passes that read depth.
+    depth_root: ID3D12RootSignature,
     sky_root: ID3D12RootSignature,
     keep: ID3D12PipelineState,
     mean: ID3D12PipelineState,
@@ -1043,18 +1157,52 @@ unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
+fn green_drop() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_AMBIENT_GREEN"))
+}
+
+fn blue_drop() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_BLUE").is_none_or(|v| v != "0"))
+}
+
+fn near_found() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_AMBIENT_NEAR"))
+}
+
+fn pass_source(define: &str, [green, blue, near]: [bool; 3]) -> String {
+    format!(
+        "#define {define}\n#define GREEN_DROP {}\n#define BLUE_DROP {}\n#define NEAR_FOUND {}\n{SOURCE}",
+        u32::from(green),
+        u32::from(blue),
+        u32::from(near),
+    )
+}
+
 fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
     use crate::rootsig::Param;
     let root = crate::rootsig::make(
         device,
         &[
-            Param::Constants { register: 0, count: 19 },
-            Param::SrvTable { register: 0, count: 1, visibility: D3D12_SHADER_VISIBILITY_ALL },
+            Param::Constants { register: 0, count: 20 },
             Param::UavTable { register: 0, count: 1 },
             Param::Uav(1),
             Param::Uav(2),
         ],
         "indirect light stand-in",
+    )?;
+    let depth_root = crate::rootsig::make(
+        device,
+        &[
+            Param::Constants { register: 0, count: 20 },
+            Param::UavTable { register: 0, count: 1 },
+            Param::Uav(1),
+            Param::Uav(2),
+            Param::SrvTable { register: 0, count: 1, visibility: D3D12_SHADER_VISIBILITY_ALL },
+        ],
+        "indirect light stand-in (depth)",
     )?;
     let sky_root = crate::rootsig::make(
         device,
@@ -1077,7 +1225,11 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
             device.CreateComputePipelineState(&desc)
         }
     };
-    let part = |define: &str, entry| pipeline(&root, &format!("#define {define}\n{SOURCE}"), entry);
+    let options = [green_drop(), blue_drop(), near_found()];
+    let part = |define: &str, entry| {
+        let rs = if matches!(define, "PLACE" | "GATHER" | "RAISE" | "REFLECT") { &depth_root } else { &root };
+        pipeline(rs, &pass_source(define, options), entry)
+    };
     let keep = part("KEEP", s!("keep"))?;
     let mean = part("KEEP", s!("mean"))?;
     let place = part("PLACE", s!("place"))?;
@@ -1101,6 +1253,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
         root,
+        depth_root,
         sky_root,
         keep,
         mean,
@@ -1150,6 +1303,7 @@ pub(crate) fn runs_for(role: Role) -> bool {
     match role {
         Role::Radiance => matches!(mode, Set::Estimate(_)) || specular().is_some(),
         Role::Air => matches!(mode, Set::Estimate(_)) && air() > 0.0 && KEPT.load(Ordering::Relaxed),
+        Role::Alpha => matches!(mode, Set::Estimate(_)) && alpha() > 0.0 && KEPT.load(Ordering::Relaxed),
         Role::Resolve => mode != Set::Off && (!matches!(mode, Set::Estimate(_)) || KEPT.load(Ordering::Relaxed)),
         Role::Reflect => {
             if mode == Set::Off {
@@ -1324,7 +1478,7 @@ pub(crate) struct Views {
     /// The image the title's program just wrote.
     pub(crate) image: D3D12_GPU_DESCRIPTOR_HANDLE,
     /// The scene's depth, for [`Role::Resolve`] and [`Role::Miss`].
-    pub(crate) depth: D3D12_GPU_DESCRIPTOR_HANDLE,
+    pub(crate) depth: Option<D3D12_GPU_DESCRIPTOR_HANDLE>,
     /// The size of the image, and how many slices it has.
     pub(crate) size: [u32; 2],
     pub(crate) slices: u32,
@@ -1373,11 +1527,13 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     if !runs_for(role) {
         return false;
     }
-    static SAID: Mutex<u32> = Mutex::new(0);
+    // Log the first two dispatches per role so Resolve/Radiance/Miss/Alpha are all visible.
+    static SAID: Mutex<[u8; 6]> = Mutex::new([0; 6]);
     {
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-        if *said < 6 {
-            *said += 1;
+        let n = &mut said[role as usize];
+        if *n < 2 {
+            *n += 1;
             tracing::info!(?role, size = ?views.size, level, constant, mode, "a stand-in for the indirect light");
         }
     }
@@ -1387,15 +1543,15 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     let [reflect_cap, reflect_floor] = reflect();
     let s = settle();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
-    let mut words = [0u32; 19];
+    let mut words = [0u32; 20];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
     words[6] = views.depth_size[0];
     words[7] = views.depth_size[1];
     words[8] = follow_alpha(role).to_bits();
-    words[9] = 4.0f32.to_bits();
-    words[10] = air().to_bits();
+    words[9] = most().to_bits();
+    words[10] = if role == Role::Alpha { alpha() } else { air() }.to_bits();
     words[11] = mode;
     words[12] = s.map_or(0.0, |v| v.jump).to_bits();
     words[13] = s.map_or(0.0, |v| v.fresh).to_bits();
@@ -1404,18 +1560,25 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[16] = reflect_floor.to_bits();
     words[17] = if once() { 1.0f32 } else { 0.0 }.to_bits();
     words[18] = least().to_bits();
+    if role == Role::Resolve {
+        words[19] = floor().to_bits();
+    }
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
     // these views need; buffers the list keeps.
     unsafe {
         uav_barrier(l);
-        l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 19, words.as_ptr().cast(), 0);
-        l.SetComputeRootDescriptorTable(1, views.depth);
-        l.SetComputeRootDescriptorTable(2, views.image);
-        l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
-        l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+        // Bind the depth SRV table only for roles that actually read depth
+        // (`Role::Resolve`, `Role::Miss`), matching `mandy` `f0606a74`.
+        l.SetComputeRootSignature(if views.depth.is_some() { &pass.depth_root } else { &pass.root });
+        l.SetComputeRoot32BitConstants(0, 20, words.as_ptr().cast(), 0);
+        l.SetComputeRootDescriptorTable(1, views.image);
+        l.SetComputeRootUnorderedAccessView(2, pass.cells.GetGPUVirtualAddress());
+        l.SetComputeRootUnorderedAccessView(3, pass.points.GetGPUVirtualAddress());
+        if let Some(depth) = views.depth {
+            l.SetComputeRootDescriptorTable(4, depth);
+        }
         let run = |pso: &ID3D12PipelineState, x, y, z| {
             l.SetPipelineState(pso);
             l.Dispatch(x, y, z);
@@ -1427,7 +1590,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 run(&pass.mean, 1, 1, 1);
                 KEPT.store(true, Ordering::Relaxed);
             }
-            Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
+            Role::Air | Role::Alpha => {
+                run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2))
+            }
             Role::Resolve => {
                 if mode == 0 {
                     run(&pass.place, 8, 9, 1);
@@ -1476,13 +1641,21 @@ mod tests {
     }
 
     #[test]
-    fn least_settings() {
+    fn least_floor_and_most_settings() {
         assert_eq!(parse_least(""), 0.0);
         assert_eq!(parse_least("0"), 0.0);
         assert_eq!(parse_least("x"), 0.0);
         assert_eq!(parse_least("-1"), 0.0);
         assert_eq!(parse_least(" 0.16 "), 0.16);
         assert_eq!(parse_least("99"), 4.0);
+        assert_eq!(parse_floor(""), 0.0);
+        assert_eq!(parse_floor("0"), 0.0);
+        assert_eq!(parse_floor("0.28"), 0.28);
+        assert_eq!(parse_floor("99"), 4.0);
+        assert_eq!(parse_most(""), 4.0);
+        assert_eq!(parse_most("2"), 2.0);
+        assert_eq!(parse_most("0"), 4.0);
+        assert_eq!(parse_most("nan"), 4.0);
     }
 
     #[test]
@@ -1519,7 +1692,12 @@ mod tests {
         assert_eq!(role(b"..CS_CacheScreenSpaceRadiance_eed2fc35.."), Some(Role::Radiance));
         assert_eq!(role(b"CS_AccumulateLocalLightInscatteringVolume_7e2f5eef"), Some(Role::Air));
         assert_eq!(role(b"..CS_UpdateHistory_1234abcd.."), Some(Role::Reflect));
+        assert_eq!(role(b"..CS_SpatialFilterAlpha_08e7839f_Wrapped.."), Some(Role::Alpha));
+        assert_eq!(role(b"..CS_VarianceFilterAlpha_b92710bc_Wrapped.."), None);
         assert_eq!(role(b"..CS_RayMiss_de6b91a6_Wrapped.."), Some(Role::Miss));
+        assert_eq!(parse_alpha(""), 0.0);
+        assert_eq!(parse_alpha("0"), 0.0);
+        assert_eq!(parse_alpha("4"), 4.0);
         assert_eq!(role(b"..CS_RayMiss_Volumetrics_3c5d8c00_Wrapped.."), None);
         assert_eq!(role(b"..CS_ScreenProbe_RayMiss_80a88544_Wrapped.."), None);
         assert_eq!(role(b"CS_TemporalResolve"), None);
@@ -1534,6 +1712,14 @@ mod tests {
             return;
         };
         make(&host.device, |bytes| host.uav_buffer(bytes)).expect("the passes");
+    }
+
+    #[test]
+    fn the_colour_drops_compile() {
+        for options in [[false, false, false], [true, true, true], [false, true, false]] {
+            let compiled = crate::host::compile(&pass_source("RAISE", options), s!("raise"), s!("cs_5_1"));
+            assert!(compiled.as_ref().is_ok_and(|code| !code.is_empty()), "{options:?}: {compiled:?}");
+        }
     }
 
     /// Executes `place`, `gather`, `raise`, and `hold` end-to-end on the live
@@ -1638,14 +1824,14 @@ mod tests {
                 .device
                 .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
                 .expect("command list");
-            let mut words = [0u32; 19];
+            let mut words = [0u32; 20];
             for (dst, v) in words.iter_mut().zip([0.75f32, 0.0, 1.0, 0.6, 0.1, 0.45]) {
                 *dst = v.to_bits();
             }
             words[6] = w;
             words[7] = h;
             words[8] = 0.25f32.to_bits();
-            words[9] = 4.0f32.to_bits();
+            words[9] = 2.0f32.to_bits();
             words[10] = 0.85f32.to_bits();
             words[11] = 0;
             words[12] = 3.0f32.to_bits();
@@ -1655,16 +1841,27 @@ mod tests {
             words[16] = 0.0f32.to_bits();
             words[17] = 1.0f32.to_bits();
             words[18] = 0.10f32.to_bits();
+            words[19] = 0.28f32.to_bits();
             list.SetDescriptorHeaps(&[Some(heap.clone())]);
+            // Non-depth passes (`keep`, `mean`) bind `p.root` (no SRV table).
             list.SetComputeRootSignature(&p.root);
-            list.SetComputeRoot32BitConstants(0, 19, words.as_ptr().cast(), 0);
-            list.SetComputeRootDescriptorTable(1, gpu0);
-            list.SetComputeRootDescriptorTable(2, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu0.ptr + (step * 2) as u64 });
-            list.SetComputeRootUnorderedAccessView(3, p.cells.GetGPUVirtualAddress());
-            list.SetComputeRootUnorderedAccessView(4, p.points.GetGPUVirtualAddress());
+            list.SetComputeRoot32BitConstants(0, 20, words.as_ptr().cast(), 0);
+            list.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu0.ptr + (step * 2) as u64 });
+            list.SetComputeRootUnorderedAccessView(2, p.cells.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(3, p.points.GetGPUVirtualAddress());
+            for (pso, x, y) in [(&p.keep, 8, 9), (&p.mean, 1, 1)] {
+                list.SetPipelineState(pso);
+                list.Dispatch(x, y, 1);
+                uav_barrier(&list);
+            }
+            // Depth passes (`place`, `gather`, `reflect`) bind `p.depth_root`.
+            list.SetComputeRootSignature(&p.depth_root);
+            list.SetComputeRoot32BitConstants(0, 20, words.as_ptr().cast(), 0);
+            list.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu0.ptr + (step * 2) as u64 });
+            list.SetComputeRootUnorderedAccessView(2, p.cells.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(3, p.points.GetGPUVirtualAddress());
+            list.SetComputeRootDescriptorTable(4, gpu0);
             for (pso, x, y) in [
-                (&p.keep, 8, 9),
-                (&p.mean, 1, 1),
                 (&p.place, 8, 9),
                 (&p.gather, 144, 1),
                 (&p.reflect, w.div_ceil(8), h.div_ceil(8)),
@@ -1676,19 +1873,26 @@ mod tests {
             // Exercise MISS_ALPHA (mode=1) and MISS_WATER (mode=2) paths on live GPU.
             for miss_mode in [1u32, 2u32] {
                 words[11] = miss_mode;
-                list.SetComputeRoot32BitConstants(0, 19, words.as_ptr().cast(), 0);
+                list.SetComputeRoot32BitConstants(0, 20, words.as_ptr().cast(), 0);
                 list.SetPipelineState(&p.reflect);
                 list.Dispatch(w.div_ceil(8), h.div_ceil(8), 1);
                 uav_barrier(&list);
             }
             words[11] = 0;
-            list.SetComputeRoot32BitConstants(0, 19, words.as_ptr().cast(), 0);
-            list.SetComputeRootDescriptorTable(2, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu0.ptr + step as u64 });
-            for pso in [&p.raise, &p.hold] {
-                list.SetPipelineState(pso);
-                list.Dispatch(w.div_ceil(8), h.div_ceil(8), 1);
-                uav_barrier(&list);
-            }
+            list.SetComputeRoot32BitConstants(0, 20, words.as_ptr().cast(), 0);
+            list.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu0.ptr + step as u64 });
+            list.SetPipelineState(&p.raise);
+            list.Dispatch(w.div_ceil(8), h.div_ceil(8), 1);
+            uav_barrier(&list);
+            // `hold` uses `p.root` (no depth SRV table).
+            list.SetComputeRootSignature(&p.root);
+            list.SetComputeRoot32BitConstants(0, 20, words.as_ptr().cast(), 0);
+            list.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu0.ptr + step as u64 });
+            list.SetComputeRootUnorderedAccessView(2, p.cells.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(3, p.points.GetGPUVirtualAddress());
+            list.SetPipelineState(&p.hold);
+            list.Dispatch(w.div_ceil(8), h.div_ceil(8), 1);
+            uav_barrier(&list);
             list.Close().expect("close ambient test list");
             let submitted = [Some(windows::core::Interface::cast::<ID3D12CommandList>(&list).expect("cast"))];
             host.queue().ExecuteCommandLists(&submitted);

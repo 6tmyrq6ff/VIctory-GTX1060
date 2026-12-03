@@ -20,6 +20,7 @@ extern "system" fn create_device(
     victory_gpu::resource::use_allocator(super::xmem::XMemAlloc, super::xmem::XMemFree);
     victory_gpu::resource::use_page_mapper(super::xmem::map_alias);
     victory_gpu::resource::use_many_page_mapper(super::xmem::map_aliases);
+    victory_gpu::resource::use_later_page_mapper(super::xmem::map_aliases_later);
     #[cfg(windows)]
     victory_gpu::on_failure(host_gpu_failed);
     device::create(adapter, parameters, iid, out)
@@ -72,6 +73,7 @@ pub fn use_shader_cache(dir: std::path::PathBuf) {
     #[cfg(windows)]
     {
         victory_gpu::pipeline::use_pipeline_cache(dir.with_file_name("pipelines"));
+        victory_gpu::use_cpu_mirror_dir(dir.with_file_name("mirrors"));
         victory_gpu::shader_cache::use_shader_cache(dir);
     }
     #[cfg(not(windows))]

@@ -908,6 +908,22 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
     }
 }
 
+/// With a UAV barrier on a depth texture that has a stencil plane, also emit
+/// the same barrier on its depth plane's twin (`resource::twin_plane_resource`).
+/// Prevents deferred lighting from reading unfinished tiled material classes.
+#[cfg(windows)]
+fn plane_twin_barrier(b: &Barrier) -> Option<Barrier> {
+    use windows::core::Interface;
+    if b.kind != 2 || b.first.is_null() {
+        return None;
+    }
+    let plane = crate::resource::twin_plane_resource(b.first)?;
+    Some(Barrier {
+        first: plane.as_raw().cast_const().cast(),
+        ..*b
+    })
+}
+
 /// An unordered access barrier on every resource: earlier shader writes
 /// finish before later work reads or writes.
 const UAV_BARRIER: Barrier = Barrier {
@@ -917,6 +933,50 @@ const UAV_BARRIER: Barrier = Barrier {
     second: 0,
     last: 0,
 };
+
+/// `VICTORY_WAIT_SHARE=1` (ported from Darner `stack9`): a full GPU wait of the
+/// title is left out when the call recorded before it on the same host list was
+/// also a full wait, with only bindings in between (`thin::binds_only`).
+#[cfg(windows)]
+fn wait_share() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WAIT_SHARE").is_some_and(|v| v == "1"))
+}
+
+#[cfg(windows)]
+thread_local! {
+    /// While a thin list is translated with `wait_share`: the host list raw pointer
+    /// whose last recorded call was a full wait, 0 if the last was other work, or `None`.
+    pub(super) static QUIET: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether a full wait on `list` can be left out (`wait_share`). If not,
+/// records that a full wait is now at the tail of `list`.
+#[cfg(windows)]
+fn wait_shared(list: &crate::host::HostList) -> bool {
+    use windows::core::Interface;
+    let at = list.list.as_raw() as usize;
+    match QUIET.get() {
+        Some(q) if q == at => true,
+        Some(_) => {
+            QUIET.set(Some(at));
+            false
+        }
+        None => false,
+    }
+}
+
+/// Whether a full GPU UAV wait is needed for `this` (`VICTORY_QUIET_WAITS=1`,
+/// ported from Darner `stack9`): returns `false` when nothing that writes has
+/// been recorded since the last full UAV wait.
+#[cfg(windows)]
+fn wait_needed(this: This) -> bool {
+    let mut needed = true;
+    with_state(this, |list, state| {
+        needed = state.wait_needed(list);
+    });
+    needed
+}
 
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
@@ -932,14 +992,17 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
         let mut host: Vec<Barrier> = barriers
             .iter()
-            .filter_map(|b| host_barrier(list, b))
+            .flat_map(|b| host_barrier(list, b).into_iter().chain(plane_twin_barrier(b)))
             .collect();
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
         if barriers.iter().any(|b| {
             b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
-        }) {
+        }) && wait_needed(this)
+            && (!host.is_empty() || !wait_shared(list))
+        {
             host.push(UAV_BARRIER);
+            with_state(this, |_, state| state.waited());
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
         }
@@ -998,6 +1061,7 @@ fn buffer_copy(this: This, list: &crate::host::HostList, to: *mut u8, from: *con
     if len == 0 {
         return;
     }
+    crate::bake::copied_into(to as usize, len);
     if list.place_copy(to as usize, from as usize, len) {
         with_state(this, |list, state| state.copied(list));
     } else {
@@ -1048,7 +1112,10 @@ pub(crate) static SELF_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic:
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
     #[cfg(windows)]
     {
-        flush_mesh(this);
+        with_state(this, |list, state| {
+            state.flush_mesh_batch(list);
+            state.wrote();
+        });
         let Some(list) = host_list(this) else {
             return;
         };
@@ -1143,7 +1210,10 @@ extern "system" fn copy_texture_region(
         use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
         use windows::core::Interface;
         const FOOTPRINT: u32 = 1;
-        flush_mesh(this);
+        with_state(this, |list, state| {
+            state.flush_mesh_batch(list);
+            state.wrote();
+        });
         // SAFETY: the title passes both locations (null is tolerated).
         let (Some(list), Some(&dst), Some(&src)) =
             (host_list(this), unsafe { dst.as_ref() }, unsafe {
@@ -1479,7 +1549,10 @@ extern "system" fn resolve(
         if unlike(dst, src) {
             return;
         }
-        flush_mesh(this);
+        with_state(this, |list, state| {
+            state.flush_mesh_batch(list);
+            state.wrote();
+        });
         // SAFETY: live textures.
         let (a, b) = unsafe { (to.GetDesc(), from.GetDesc()) };
         // D3D12 requires a multisampled source (`Count > 1`) and single-sampled
@@ -1585,7 +1658,10 @@ extern "system" fn clear_rtv(
             return;
         }
         const RENDER_TARGET: u32 = 0x4;
-        flush_mesh(this);
+        with_state(this, |list, state| {
+            state.flush_mesh_batch(list);
+            state.wrote();
+        });
         ensure_state(list, record.resource, RENDER_TARGET);
         let rtv = host.rtv(Some(texture), record.desc().as_ref());
         list.mark_op(crate::host::ListOp::ClearRtv);
@@ -1648,7 +1724,10 @@ extern "system" fn clear_dsv(
             return;
         }
         const DEPTH_WRITE: u32 = 0x10;
-        flush_mesh(this);
+        with_state(this, |list, state| {
+            state.flush_mesh_batch(list);
+            state.wrote();
+        });
         // A depth texture shaders also write: what they wrote, first (the
         // clear may be of one slice or of some rectangles).
         list.twin_use(record.resource, false, true);
@@ -1682,6 +1761,7 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
         && src != 0
     {
         let len = len as usize;
+        crate::bake::copied_into(dst as usize, len);
         if list.place_copy(dst as usize, src as usize, len) {
             with_state(this, |list, state| state.copied(list));
             return;
@@ -1735,6 +1815,8 @@ extern "system" fn resolve_queries(
     buffer: This,
     offset: u64,
 ) {
+    #[cfg(windows)]
+    with_state(this, |_, state| state.wrote());
     const OCCLUSION: u32 = 0;
     const BINARY: u32 = 1;
     const TIMESTAMP: u32 = 2;
@@ -1796,7 +1878,10 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
     #[cfg(windows)]
     {
         with_state(this, |list, state| state.synced(list));
-        if let Some(list) = host_list(this) {
+        if let Some(list) = host_list(this)
+            && wait_needed(this)
+            && !wait_shared(list)
+        {
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
             #[cfg(feature = "diagnostics")]
             {
@@ -1821,6 +1906,7 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
             let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
             // SAFETY: an open list.
             unsafe { list.list.ResourceBarrier(&[barrier]) };
+            with_state(this, |_, state| state.waited());
         }
     }
     let _ = (this, flags, control, address, size);
@@ -2391,10 +2477,13 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
         list.mark_op(crate::host::ListOp::BarrierGroups);
         with_state(this, |list, state| state.synced(list));
-        // SAFETY: the same layout; no resource named.
-        let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
-        // SAFETY: an open list.
-        unsafe { list.list.ResourceBarrier(&[barrier]) };
+        if wait_needed(this) && !wait_shared(list) {
+            // SAFETY: the same layout; no resource named.
+            let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+            // SAFETY: an open list.
+            unsafe { list.list.ResourceBarrier(&[barrier]) };
+            with_state(this, |_, state| state.waited());
+        }
     }
     #[cfg(not(windows))]
     let _ = (this, count);

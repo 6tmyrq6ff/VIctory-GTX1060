@@ -420,13 +420,14 @@ pub(crate) struct HostPipeline {
     pub(crate) draws_sky: bool,
     pub(crate) needs_view_heap: bool,
     pub(crate) stores: bool,
+    pub(crate) writes: bool,
     /// Its depth, stencil, cull and blend state in short, for the frame
     /// listing (empty for compute).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     pub(crate) state: String,
 }
 
-fn pipeline_flags(stages: &[Stage], emul_cs: Option<&Stage>) -> (bool, bool, bool, bool) {
+fn pipeline_flags(stages: &[Stage], emul_cs: Option<&Stage>) -> (bool, bool, bool, bool, bool) {
     let is_bake = stages
         .iter()
         .any(|s| crate::draw::is_bake_shader_hash(s.shader.hash.as_str()))
@@ -437,7 +438,84 @@ fn pipeline_flags(stages: &[Stage], emul_cs: Option<&Stage>) -> (bool, bool, boo
         .any(|s| !s.root_uavs.is_empty() || !s.root_srvs.is_empty());
     let stores = stages.iter().any(|s| s.translated().stores)
         || emul_cs.is_some_and(|s| s.translated().stores);
-    (is_bake, draws_sky, needs_view_heap, stores)
+    let writes = stages.iter().any(|s| s.translated().writes)
+        || emul_cs.is_some_and(|s| s.translated().writes);
+    (is_bake, draws_sky, needs_view_heap, stores, writes)
+}
+
+/// `VICTORY_STATIC_SAMPLERS_LINEAR` (ported from ProjectLeonida/mandy):
+/// forces immediate static samplers in matching shaders to filter linearly in
+/// minification, magnification, and mipmaps (preserving anisotropic filters and
+/// reduction/comparison bits).
+/// - unset, empty or `0`: none; every sampler filters as decoded.
+/// - `1`: all shaders.
+/// - comma-separated list (e.g. `PS_Composite`): shaders whose container holds
+///   one of the names or whose 16-digit hash matches. Keeping this scoped to
+///   `PS_Composite` removes 33^3 tonemapping LUT posterization/banding without
+///   blurring point-sampled bilateral fog upsamples (`CS_ApplyCombinedDeferred`).
+#[derive(Debug, PartialEq, Eq)]
+enum LinearScope {
+    None,
+    All,
+    Named(Vec<String>),
+}
+
+impl LinearScope {
+    fn parse(set: &str) -> Self {
+        match set.trim() {
+            "" | "0" => Self::None,
+            "1" => Self::All,
+            names => Self::Named(
+                names
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|n| !n.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
+            ),
+        }
+    }
+
+    fn takes(&self, hash: &str, container: &[u8]) -> bool {
+        match self {
+            Self::None => false,
+            Self::All => true,
+            Self::Named(names) => names.iter().any(|name| {
+                name.eq_ignore_ascii_case(hash)
+                    || container.windows(name.len()).any(|w| w == name.as_bytes())
+            }),
+        }
+    }
+}
+
+/// `filter` (`D3D12_FILTER`) with linear min/mag/mip unless already anisotropic.
+fn linear_filter(filter: u32) -> u32 {
+    if filter & 0x7f != 0x54 && filter & 0x7f != 0x55 {
+        (filter & 0x180) | 0x15
+    } else {
+        filter
+    }
+}
+
+fn static_filter(shader: &Shader, filter: u32) -> u32 {
+    static SCOPE: std::sync::OnceLock<LinearScope> = std::sync::OnceLock::new();
+    let scope = SCOPE.get_or_init(|| {
+        let scope = LinearScope::parse(
+            &std::env::var("VICTORY_STATIC_SAMPLERS_LINEAR").unwrap_or_default(),
+        );
+        if scope != LinearScope::None {
+            tracing::info!(
+                ?scope,
+                "VICTORY_STATIC_SAMPLERS_LINEAR: immediate static samplers made linear"
+            );
+        }
+        scope
+    });
+    if scope.takes(&shader.hash, &shader.container) {
+        linear_filter(filter)
+    } else {
+        filter
+    }
 }
 
 /// Appends the root parameters, descriptor ranges, and static samplers
@@ -555,8 +633,9 @@ fn append_stage_bindings(
         }
         super::samplers::know(&t.static_samplers);
         for (n, s) in t.static_samplers.iter().enumerate() {
+            let filter = static_filter(shader, s.filter_for_host(aniso_point_mip_supported));
             samplers.push(D3D12_STATIC_SAMPLER_DESC {
-                Filter: D3D12_FILTER(s.filter_for_host(aniso_point_mip_supported) as i32),
+                Filter: D3D12_FILTER(filter as i32),
                 AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
                 AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
                 AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
@@ -880,7 +959,7 @@ impl HostPipeline {
                 .iter()
                 .find(|&&(slot, _)| slot == victory_shader::emit::SLOT_MESH_PRIMS)
                 .map(|&(_, param)| param);
-            let (is_bake_shader, draws_sky, needs_view_heap, stores) =
+            let (is_bake_shader, draws_sky, needs_view_heap, stores, writes) =
                 pipeline_flags(&ps_bound, Some(&cs_stage));
             return Some(HostPipeline {
                 compute: false,
@@ -905,6 +984,7 @@ impl HostPipeline {
                 draws_sky,
                 needs_view_heap,
                 stores,
+                writes,
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
@@ -970,7 +1050,8 @@ impl HostPipeline {
             };
             tracing::info!(?shaders, "host pipeline");
             crate::host::name(&pso, || format!("{shaders:?}"));
-            let (is_bake_shader, draws_sky, needs_view_heap, stores) = pipeline_flags(&bound, None);
+            let (is_bake_shader, draws_sky, needs_view_heap, stores, writes) =
+                pipeline_flags(&bound, None);
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
@@ -983,6 +1064,7 @@ impl HostPipeline {
                 draws_sky,
                 needs_view_heap,
                 stores,
+                writes,
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
@@ -1029,7 +1111,8 @@ impl HostPipeline {
             };
             tracing::info!(?shaders, "host mesh pipeline");
             crate::host::name(&pso, || format!("{shaders:?}"));
-            let (is_bake_shader, draws_sky, needs_view_heap, stores) = pipeline_flags(&bound, None);
+            let (is_bake_shader, draws_sky, needs_view_heap, stores, writes) =
+                pipeline_flags(&bound, None);
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
@@ -1042,6 +1125,7 @@ impl HostPipeline {
                 draws_sky,
                 needs_view_heap,
                 stores,
+                writes,
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
@@ -1181,7 +1265,8 @@ impl HostPipeline {
             cull = g.rasterizer.CullMode.0,
             "host graphics state"
         );
-        let (is_bake_shader, draws_sky, needs_view_heap, stores) = pipeline_flags(&bound, None);
+        let (is_bake_shader, draws_sky, needs_view_heap, stores, writes) =
+            pipeline_flags(&bound, None);
         Some(HostPipeline {
             compute: false,
             mesh: false,
@@ -1194,6 +1279,7 @@ impl HostPipeline {
             draws_sky,
             needs_view_heap,
             stores,
+            writes,
             slots: g.slots(),
             inputs: g.elements(),
             rects: rect_gs.is_some(),
@@ -1924,5 +2010,21 @@ mod tests {
         container.extend_from_slice(&8u32.to_le_bytes());
         container.extend_from_slice(&flags.to_le_bytes());
         assert_eq!(dxil_features(&container), flags);
+    }
+
+    #[test]
+    fn static_sampler_linear_scope_matches_composite_and_preserves_aniso() {
+        assert_eq!(LinearScope::parse(""), LinearScope::None);
+        assert_eq!(LinearScope::parse("0"), LinearScope::None);
+        assert_eq!(LinearScope::parse("1"), LinearScope::All);
+        let composite = LinearScope::parse("PS_Composite, 6318f669e4f17d65");
+        assert!(composite.takes("0000000000000000", b"..PS_CompositeNMB_1234.."));
+        assert!(composite.takes("6318f669e4f17d65", b"..other.."));
+        assert!(!composite.takes("aaaaaaaaaaaaaaaa", b"..CS_ApplyCombinedDeferred.."));
+        // Point -> linear; comparison point (0x80) -> comparison linear (0x95); aniso stays aniso.
+        assert_eq!(linear_filter(0x00), 0x15);
+        assert_eq!(linear_filter(0x80), 0x95);
+        assert_eq!(linear_filter(0x55), 0x55);
+        assert_eq!(linear_filter(0xd5), 0xd5);
     }
 }

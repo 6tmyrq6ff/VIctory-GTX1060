@@ -273,6 +273,14 @@ fn touches(at: usize, len: usize) -> bool {
     hi != 0 && (at as u64) < hi && (at as u64).saturating_add(len as u64) > BOUNDS[0].load(Ordering::Relaxed)
 }
 
+/// Whether all of `[at, at + len)` is ported memory (used by `crate::bake`).
+pub(crate) fn holds(at: u64, len: u64) -> bool {
+    let Some(end) = at.checked_add(len).filter(|_| touches(at as usize, len as usize)) else {
+        return false;
+    };
+    REGIONS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|r| r.start <= at && end <= r.end)
+}
+
 /// A fill of upload memory read `len` bytes at `src` on the CPU.
 pub(crate) fn filled(src: usize, len: usize) {
     if touches(src, len) {

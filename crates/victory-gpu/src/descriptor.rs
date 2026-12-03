@@ -335,6 +335,14 @@ pub(crate) fn in_shader_heap(at: usize, len: usize) -> bool {
 }
 
 #[cfg(windows)]
+impl SyncedHeaps {
+    /// Nothing to wait for (lists that read no title heap, e.g. present copy).
+    pub(crate) fn none() -> SyncedHeaps {
+        SyncedHeaps(None)
+    }
+}
+
+#[cfg(windows)]
 impl Drop for SyncedHeaps {
     fn drop(&mut self) {
         let Some(mine) = self.0 else {
@@ -786,6 +794,44 @@ pub(crate) fn release_dynamic(heap: usize, id: u64, first: u32, n: u32) {
     }
 }
 
+/// Gives back a landed command list's entire batch of dynamic descriptor slots
+/// under ONE `SHADER_HEAPS` read lock and ONE `HostHeap::next` lock per heap
+/// instead of locking once per table (~12,500 lock acquisitions/frame saved).
+#[cfg(windows)]
+pub(crate) fn release_dynamic_batch(items: &[(usize, u64, u32, u32)]) {
+    if items.is_empty() {
+        return;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    // Common case: every table in a list belongs to the same `(heap, id)`.
+    let (first_heap, first_id) = (items[0].0, items[0].1);
+    if items.iter().all(|&(h, id, _, _)| h == first_heap && id == first_id) {
+        if heaps.iter().any(|&(_, _, h)| h == first_heap)
+            // SAFETY: registered heaps are live (removed when dropped).
+            && let Some(Some(host)) = unsafe { &*(first_heap as *const Heap) }.host.get()
+        {
+            host.release_batch(first_id, items.iter().map(|&(_, _, first, n)| (first, n)));
+        }
+        return;
+    }
+    // Multi-heap fallback: release contiguous runs sharing `(heap, id)`.
+    let mut i = 0;
+    while i < items.len() {
+        let (heap, id) = (items[i].0, items[i].1);
+        let mut end = i + 1;
+        while end < items.len() && items[end].0 == heap && items[end].1 == id {
+            end += 1;
+        }
+        if heaps.iter().any(|&(_, _, h)| h == heap)
+            // SAFETY: registered heaps are live (removed when dropped).
+            && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+        {
+            host.release_batch(id, items[i..end].iter().map(|&(_, _, first, n)| (first, n)));
+        }
+        i = end;
+    }
+}
+
 /// Runs `f` with the host heap of the title's largest view heap, if there is
 /// one (nothing is waited for).
 #[cfg(windows)]
@@ -947,7 +993,7 @@ const DSV_TAG: u32 = u32::from_le_bytes(*b"vDSV");
 
 /// A shader view or sampler as the title described it (descriptions in the
 /// host's layout, kept as words), for the host to build its own from.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum View {
     /// Constant buffer: GPU address and size.
     Constant(u64, u32),
@@ -1004,16 +1050,53 @@ impl View {
 /// without the address: as many as the title has kinds of textures and
 /// buffers, however often it moves them).
 /// `VICTORY_VIEW_INLINE=0`: every view is an entry, as before.
+/// Fast non-cryptographic 64-bit hasher for internal view/shape lookup maps
+/// (ported from Darner #666; keeps lock hold times O(1) without extra crates).
+#[derive(Default)]
+struct FxHasher(u64);
+
+impl std::hash::Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let mut h = self.0;
+        let mut chunks = bytes.chunks_exact(8);
+        for c in &mut chunks {
+            let v = u64::from_ne_bytes(c.try_into().expect("8-byte chunk"));
+            h = (h.rotate_left(5) ^ v).wrapping_mul(K);
+        }
+        for &b in chunks.remainder() {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
+        }
+        self.0 = h;
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.write_u64(i as u64);
+    }
+}
+
+type FastMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<FxHasher>>;
+
 struct Views {
     /// Each entry's view and generation.
     list: Vec<(View, u32)>,
-    index: std::collections::BTreeMap<View, u32>,
+    index: FastMap<View, u32>,
     /// Entries naming each resource.
-    by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
+    by_resource: FastMap<usize, Vec<u32>>,
     free: Vec<u32>,
-    /// The shapes of views of placed memory, and where each is.
-    shapes: Vec<Shape>,
-    shape_index: std::collections::BTreeMap<Shape, u32>,
     /// Entries of views that no resource releases (constant buffer views
     /// and views of placed memory that did not fit a record), oldest first,
     /// with the generation each was made at: past [`ownerless_cap`] the
@@ -1021,19 +1104,43 @@ struct Views {
     ownerless: std::collections::VecDeque<(u32, u32)>,
 }
 
+/// Append-only table of placed-view shapes, kept under its own `RwLock` so
+/// frequent `PLACED` lookups across recording threads never stall behind
+/// `VIEWS` resource-creation or `forget` writes (ported from Darner #666).
+struct ViewShapes {
+    shapes: Vec<Shape>,
+    shape_index: FastMap<Shape, u32>,
+}
+
 /// Read far more often than written: every slot a draw reads through a
 /// table is looked up here, on several recording threads at once in the
-/// world. Readers share it; only a view not seen before (a new table entry
-/// or shape) and a released resource take it alone.
-static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
-    list: Vec::new(),
-    index: std::collections::BTreeMap::new(),
-    by_resource: std::collections::BTreeMap::new(),
-    free: Vec::new(),
-    shapes: Vec::new(),
-    shape_index: std::collections::BTreeMap::new(),
-    ownerless: std::collections::VecDeque::new(),
-});
+/// world. Readers share it; only a view not seen before (a new table entry)
+/// and a released resource take it alone.
+static VIEWS: std::sync::OnceLock<std::sync::RwLock<Views>> = std::sync::OnceLock::new();
+static VIEW_SHAPES: std::sync::OnceLock<std::sync::RwLock<ViewShapes>> = std::sync::OnceLock::new();
+
+#[inline]
+fn views_lock() -> &'static std::sync::RwLock<Views> {
+    VIEWS.get_or_init(|| {
+        std::sync::RwLock::new(Views {
+            list: Vec::new(),
+            index: FastMap::default(),
+            by_resource: FastMap::default(),
+            free: Vec::new(),
+            ownerless: std::collections::VecDeque::new(),
+        })
+    })
+}
+
+#[inline]
+fn shapes_lock() -> &'static std::sync::RwLock<ViewShapes> {
+    VIEW_SHAPES.get_or_init(|| {
+        std::sync::RwLock::new(ViewShapes {
+            shapes: Vec::new(),
+            shape_index: FastMap::default(),
+        })
+    })
+}
 
 /// How many table entries of views without a resource are kept
 /// ([`Views::ownerless`]). `VICTORY_OWNERLESS_VIEWS=<n>` keeps `n` (0: all).
@@ -1137,7 +1244,7 @@ fn placed_words(shape: u32, address: u64) -> [u32; 2] {
     kind_words(PLACED, u64::from(shape) << PLACED_ADDRESS_BITS | address)
 }
 
-impl Views {
+impl ViewShapes {
     /// The number of `shape`, a new one if it is not there yet; `None` when
     /// the shapes are full (the view is then a table entry).
     fn shape(&mut self, shape: Shape) -> Option<u32> {
@@ -1163,14 +1270,73 @@ impl Views {
     /// The view of placed memory [`placed_words`] named.
     fn placed_of(&self, i: u32, generation: u32) -> Option<View> {
         let payload = payload(i, generation);
-        let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
-        let &(unordered, resource, rest) = self.shapes.get((payload >> PLACED_ADDRESS_BITS) as usize)?;
-        let mut desc = [0u32; 16];
-        desc[..10].copy_from_slice(&rest[..10]);
-        (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
-        desc[12..].copy_from_slice(&rest[10..]);
-        Some(View::Placed(unordered, resource, desc))
+        let shape = self.shapes.get((payload >> PLACED_ADDRESS_BITS) as usize)?;
+        Some(placed_from(shape, payload))
     }
+}
+
+fn placed_from(shape: &Shape, payload: u64) -> View {
+    let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
+    let &(unordered, resource, rest) = shape;
+    let mut desc = [0u32; 16];
+    desc[..10].copy_from_slice(&rest[..10]);
+    (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+    desc[12..].copy_from_slice(&rest[10..]);
+    View::Placed(unordered, resource, desc)
+}
+
+const SHAPE_CACHED: usize = 1024;
+
+thread_local! {
+    static SHAPES_BY_NUMBER: std::cell::RefCell<Vec<Option<(u32, Shape)>>> = const { std::cell::RefCell::new(Vec::new()) };
+    static NUMBERS_BY_SHAPE: std::cell::RefCell<Vec<Option<(Shape, u32)>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// `VICTORY_SHAPE_CACHE=1` (ported from Darner): look up append-only placed-view
+/// shapes in a per-thread 1024-slot cache before taking `VIEW_SHAPES.read()`.
+fn shape_cache() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHAPE_CACHE").is_some_and(|v| v == "1"))
+}
+
+fn cached_shape_id(shape: &Shape) -> Option<u32> {
+    use std::hash::BuildHasher;
+    let slot = std::hash::BuildHasherDefault::<FxHasher>::default().hash_one(shape) as usize % SHAPE_CACHED;
+    NUMBERS_BY_SHAPE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.is_empty() {
+            cache.resize(SHAPE_CACHED, None);
+        }
+        if let Some((kept, number)) = &cache[slot]
+            && kept == shape
+        {
+            return Some(*number);
+        }
+        let number = shapes_read().shape_index.get(shape).copied()?;
+        cache[slot] = Some((*shape, number));
+        Some(number)
+    })
+}
+
+fn cached_shape(number: u32) -> Option<Shape> {
+    let slot = number as usize % SHAPE_CACHED;
+    SHAPES_BY_NUMBER.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.is_empty() {
+            cache.resize(SHAPE_CACHED, None);
+        }
+        if let Some((kept, shape)) = &cache[slot]
+            && *kept == number
+        {
+            return Some(*shape);
+        }
+        let shape = *shapes_read().shapes.get(number as usize)?;
+        cache[slot] = Some((number, shape));
+        Some(shape)
+    })
+}
+
+impl Views {
 
     /// The record words of `view` as a table entry, if it has one.
     fn entry_of(&self, view: &View) -> Option<[u32; 2]> {
@@ -1280,8 +1446,12 @@ fn words_for(mut view: View) -> [u32; 2] {
                 let (shape, address) = shape_of(*unordered, resource, desc);
                 if address >> PLACED_ADDRESS_BITS == 0 {
                     // Nearly every placed view has a shape seen before.
-                    let known = views_read().shape_index.get(&shape).copied();
-                    let shape = known.or_else(|| views_write().shape(shape));
+                    let known = if shape_cache() {
+                        cached_shape_id(&shape)
+                    } else {
+                        shapes_read().shape_index.get(&shape).copied()
+                    };
+                    let shape = known.or_else(|| shapes_write().shape(shape));
                     if let Some(shape) = shape {
                         NAMED_WHOLE[1].fetch_add(1, Relaxed);
                         return placed_words(shape, address);
@@ -1299,11 +1469,19 @@ fn words_for(mut view: View) -> [u32; 2] {
 }
 
 fn views_read() -> std::sync::RwLockReadGuard<'static, Views> {
-    VIEWS.read().unwrap_or_else(|e| e.into_inner())
+    views_lock().read().unwrap_or_else(|e| e.into_inner())
 }
 
 fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
-    VIEWS.write().unwrap_or_else(|e| e.into_inner())
+    views_lock().write().unwrap_or_else(|e| e.into_inner())
+}
+
+fn shapes_read() -> std::sync::RwLockReadGuard<'static, ViewShapes> {
+    shapes_lock().read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn shapes_write() -> std::sync::RwLockWriteGuard<'static, ViewShapes> {
+    shapes_lock().write().unwrap_or_else(|e| e.into_inner())
 }
 
 /// For the memory line: the distinct views kept ([`Views`]), those of them
@@ -1318,6 +1496,7 @@ fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
 pub(crate) fn views_kept() -> [u64; 8] {
     use std::sync::atomic::Ordering::Relaxed;
     let views = views_read();
+    let shapes = shapes_read();
     let each = size_of::<(View, u32)>() as u64;
     let shape = size_of::<Shape>() as u64;
     let (mut constants, mut placed) = (0, 0);
@@ -1333,11 +1512,11 @@ pub(crate) fn views_kept() -> [u64; 8] {
         views.free.len() as u64,
         views.list.capacity() as u64 * each
             + views.index.len() as u64 * each * 3 / 2
-            + views.shapes.capacity() as u64 * shape
-            + views.shape_index.len() as u64 * shape * 3 / 2,
+            + shapes.shapes.capacity() as u64 * shape
+            + shapes.shape_index.len() as u64 * shape * 3 / 2,
         constants,
         placed,
-        views.shapes.len() as u64,
+        shapes.shapes.len() as u64,
         NAMED_WHOLE[0].load(Relaxed),
         NAMED_WHOLE[1].load(Relaxed),
     ]
@@ -1475,6 +1654,12 @@ pub(crate) fn forget(resource: usize) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&resource);
+    // Read-check first (ported from Darner #666): most released resources have
+    // no table entries in `by_resource` (placed views and CBVs are inline), so
+    // skipping `views_write()` avoids stalling concurrent recording readers.
+    if !views_read().by_resource.contains_key(&resource) {
+        return;
+    }
     let mut views = views_write();
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
@@ -1505,7 +1690,15 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
             (*current == generation).then(|| view.clone())
         }
         CONSTANT => Some(constant_of(i, generation)),
-        PLACED => views_read().placed_of(i, generation),
+        PLACED => {
+            if shape_cache() {
+                let payload = payload(i, generation);
+                let shape = cached_shape((payload >> PLACED_ADDRESS_BITS) as u32)?;
+                Some(placed_from(&shape, payload))
+            } else {
+                shapes_read().placed_of(i, generation)
+            }
+        }
         _ => None,
     }
 }
@@ -1540,11 +1733,16 @@ fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
 }
 
 /// Device method.
+///
+/// With no description writes a null view (`Constant(0, 0)`, made null in a
+/// draw's table), matching D3D12 `CreateConstantBufferView` so stale constants
+/// from an earlier view in the slot are never read.
 pub(crate) extern "system" fn create_cbv(_: This, desc: *const [u32; 4], handle: u64) {
-    if let Some([lo, hi, size, _]) = words(desc) {
-        let address = u64::from(lo) | u64::from(hi) << 32;
-        record(handle, View::Constant(address, size));
-    }
+    let view = match words(desc) {
+        Some([lo, hi, size, _]) => View::Constant(u64::from(lo) | u64::from(hi) << 32, size),
+        None => View::Constant(0, 0),
+    };
+    record(handle, view);
 }
 
 /// Device method.
@@ -2072,14 +2270,23 @@ mod tests {
     }
 
     #[test]
+    fn a_null_constant_view_replaces_the_view_there_before() {
+        let null = std::ptr::null();
+        let slots = vec![0u64; 2 * 4];
+        let at = slots.as_ptr() as u64;
+        create_cbv(null, &[0x1000, 1, 256, 0], at);
+        assert_eq!(view(at), Some(View::Constant(0x1_0000_1000, 256)));
+        create_cbv(null, std::ptr::null(), at);
+        assert_eq!(view(at), Some(View::Constant(0, 0)));
+    }
+
+    #[test]
     fn ownerless_entries_are_capped() {
         let mut views = Views {
             list: Vec::new(),
-            index: std::collections::BTreeMap::new(),
-            by_resource: std::collections::BTreeMap::new(),
+            index: FastMap::default(),
+            by_resource: FastMap::default(),
             free: Vec::new(),
-            shapes: Vec::new(),
-            shape_index: std::collections::BTreeMap::new(),
             ownerless: std::collections::VecDeque::new(),
         };
         let placed = |n: u32| View::Placed(false, [n; 14], [n; 16]);
@@ -2159,8 +2366,8 @@ mod tests {
             View::Placed(_, r, _) => *r == resource,
             _ => false,
         };
-        let entries = || VIEWS.read().unwrap().list.iter().filter(|(v, _)| mine(v)).count();
-        let shapes = || VIEWS.read().unwrap().shapes.iter().filter(|s| s.1 == resource).count();
+        let entries = || views_read().list.iter().filter(|(v, _)| mine(v)).count();
+        let shapes = || shapes_read().shapes.iter().filter(|s| s.1 == resource).count();
         for n in 0..20_000u64 {
             let address = 0x6_0000_0000 + n * 0x100;
             create_cbv(null, &[address as u32, (address >> 32) as u32, 512, 0], at);

@@ -174,6 +174,7 @@ pub fn note_fsr_upscale(
     motion: *const Object,
     camera: FsrUpscaleCamera,
 ) {
+    crate::fsr_fg::record_sizes(camera.render, camera.output);
     if !crate::fsr_fg::noting() {
         return;
     }

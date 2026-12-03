@@ -255,8 +255,8 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
             found.resize(count, 0);
         }
         let mut granularity = 0;
-        #[cfg(feature = "diagnostics")]
-        let started = std::time::Instant::now();
+        let started = (cfg!(feature = "diagnostics") || crate::askcost::on())
+            .then(std::time::Instant::now);
         // SAFETY: the answer buffer holds `count` entries.
         let failed = unsafe {
             GetWriteWatch(
@@ -269,22 +269,28 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
             )
         } != 0;
         #[cfg(feature = "diagnostics")]
-        {
+        if let Some(started) = started {
             tally(10, u64::from(failed));
             tally(11, started.elapsed().as_nanos() as u64);
         }
         if failed {
             return None;
         }
-        #[cfg(feature = "diagnostics")]
-        {
-            tally(12, count as u64);
-            use crate::copystat::{C, add};
-            add(C::Watches, 1);
-            add(C::WatchUs, started.elapsed().as_micros() as u64);
-            slow(started.elapsed().as_micros() as u64);
-            tally(0, 1);
-            tally(1, ((last - first) * (PAGE >> 10)) as u64);
+        if let Some(started) = started {
+            let elapsed = started.elapsed();
+            if crate::askcost::on() {
+                crate::askcost::sample((last - first) as u64, count as u64, elapsed.as_nanos() as u64);
+            }
+            #[cfg(feature = "diagnostics")]
+            {
+                tally(12, count as u64);
+                use crate::copystat::{C, add};
+                add(C::Watches, 1);
+                add(C::WatchUs, elapsed.as_micros() as u64);
+                slow(elapsed.as_micros() as u64);
+                tally(0, 1);
+                tally(1, ((last - first) * (PAGE >> 10)) as u64);
+            }
         }
         let mut pages: Vec<(usize, u16)> = Vec::new();
         for &at in &found[..count] {
@@ -298,11 +304,41 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
     })
 }
 
-/// Ranges of one submission closer than this are asked about together:
-/// walking the pages between them costs less than another kernel call (a
-/// call that resets written pages costs 30-70 microseconds whatever the
-/// range).
-const AHEAD_GAP: usize = (8 << 20) / PAGE;
+/// Ranges of one submission closer than this are asked about together
+/// (`VICTORY_ASK_NEAR`, on: 512 KiB; `0`: 8 MiB, as before; ported from
+/// `ReVIctory` `9548f07e`). Avoids walking 8 MiB of unrefreshed streaming
+/// memory just to save a 0.3 us kernel call.
+fn ahead_gap() -> usize {
+    #[cfg(test)]
+    if let Some(near) = NEAR_IN_TEST.get() {
+        return if near { NEAR_GAP } else { WIDE_GAP };
+    }
+    if crate::toggled!("VICTORY_ASK_NEAR") { NEAR_GAP } else { WIDE_GAP }
+}
+
+const NEAR_GAP: usize = (512 << 10) / PAGE;
+const WIDE_GAP: usize = (8 << 20) / PAGE;
+
+#[cfg(test)]
+thread_local! {
+    /// [`ahead_gap`], for what this thread asks.
+    pub(crate) static NEAR_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `ranges` (page ranges) without those that lie in another: what is left to
+/// ask about one by one (`O(n log n)` instead of `O(n^2)`).
+fn not_in_another(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    // By start, the longer first: what lies in another lies in one before it.
+    ranges.sort_unstable_by_key(|r| (r.0, std::cmp::Reverse(r.1)));
+    let mut furthest = 0;
+    ranges.retain(|r| {
+        let new = r.1 > furthest;
+        furthest = furthest.max(r.1);
+        new
+    });
+    ranges
+}
+
 /// The most one asking covers (its answer needs 8 bytes per 4 KiB page).
 const AHEAD_MAX: usize = (1 << 30) / PAGE;
 
@@ -313,13 +349,15 @@ const AHEAD_MAX: usize = (1 << 30) / PAGE;
 /// 456 ms, in run 14). Ranges that are not write-watched, or lie alone, are
 /// left to `writes`.
 pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
-    let mut pieces: Vec<(usize, usize)> = ranges
-        .iter()
-        // Not view memory known by its bits: the kernel would refuse the
-        // asking (and, asked together with others, theirs).
-        .filter(|r| r.0 < r.1 && !published(r.0, r.1) && !refused_as_view(r.0, r.1))
-        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
-        .collect();
+    let mut pieces: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    pieces.extend(
+        ranges
+            .iter()
+            // Not view memory known by its bits: the kernel would refuse the
+            // asking (and, asked together with others, theirs).
+            .filter(|r| r.0 < r.1 && !published(r.0, r.1) && !refused_as_view(r.0, r.1))
+            .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE))),
+    );
     if pieces.len() < 2 {
         return;
     }
@@ -331,13 +369,14 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     }
     let _all = Asking::hold_all();
     let (mut asked, mut written) = (Vec::new(), Vec::new());
+    let gap = crate::askcost::gap(ahead_gap());
     let mut i = 0;
     while i < pieces.len() {
         let first = pieces[i].0;
         let mut last = pieces[i].1;
         let mut k = i + 1;
         while k < pieces.len()
-            && pieces[k].0 <= last + AHEAD_GAP
+            && pieces[k].0 <= last + gap
             && last.max(pieces[k].1) - first <= AHEAD_MAX
         {
             last = last.max(pieces[k].1);
@@ -568,19 +607,23 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     // askings a frame with the switch on, as without it). They are asked
     // here, once; what is not write-watched stays with `writes`.
     let mut written = Vec::new();
+    let mut alone_ranges: Vec<(usize, usize)> = Vec::new();
     for &(start, end) in ranges {
         if start >= end || published(start, end) || refused_as_view(start, end) {
             continue;
         }
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-        if !ahead_holds(&ahead, first, last)
-            && let Some(pages) = kernel_written(first, last)
-        {
-            written.extend(pages);
-            ahead.push((first, last));
-            ahead_normalize(&mut ahead);
+        if !ahead_holds(&ahead, first, last) {
+            alone_ranges.push((first, last));
         }
     }
+    for (first, last) in not_in_another(alone_ranges) {
+        if let Some(pages) = kernel_written(first, last) {
+            written.extend(pages);
+            ahead.push((first, last));
+        }
+    }
+    ahead_normalize(&mut ahead);
     note_hot(&written);
     let mut j = journal_mut();
     // A number of its own, and the one this asking stands under: between
@@ -2801,9 +2844,106 @@ pub fn title_memory_splitting(at: usize, len: usize) {
 /// does.
 static MAPPING: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
+/// Whether a read in place that names its range ([`title_memory_reading_range`])
+/// waits only for the changes of mapping that touch that range
+/// (`VICTORY_REMAP_SPANS=0`: for every change, as before).
+fn remap_spans() -> bool {
+    crate::toggled!("VICTORY_REMAP_SPANS")
+}
+
+/// What changes of mapping touch and what is read in place beside them
+/// ([`remap_spans`]).
+struct Spans {
+    /// The number of the last change that declared its spans.
+    last: u64,
+    /// Changes under way or waiting to begin: their number, and the spans
+    /// (first byte, past the last) they may unmap for their moment.
+    changing: Vec<(u64, Vec<(usize, usize)>)>,
+    /// Ranges being read in place by readers that named them.
+    reading: Vec<(usize, usize)>,
+}
+
+impl Spans {
+    /// Whether a change touches `[start, end)`.
+    fn changes(&self, start: usize, end: usize) -> bool {
+        self.changing
+            .iter()
+            .any(|(_, of)| of.iter().any(|&(a, b)| a < end && start < b))
+    }
+
+    /// Whether a named read is under way in what change `number` touches.
+    fn read(&self, number: u64) -> bool {
+        self.changing
+            .iter()
+            .find(|(n, _)| *n == number)
+            .is_some_and(|(_, of)| {
+                self.reading
+                    .iter()
+                    .any(|&(start, end)| of.iter().any(|&(a, b)| a < end && start < b))
+            })
+    }
+}
+
+static SPANS: Mutex<Spans> = Mutex::new(Spans {
+    last: 0,
+    changing: Vec::new(),
+    reading: Vec::new(),
+});
+
+/// A change or a named read ended: who waits for it looks again.
+static SPANS_MOVED: std::sync::Condvar = std::sync::Condvar::new();
+
+/// Since the last frame-rate line, of the reads in place that named their
+/// range ([`title_memory_reading_range`], with [`remap_spans`]): how many
+/// there were, how many went on beside a change under way that did not touch
+/// them, and how many waited for one that did.
+#[allow(dead_code)]
+pub(crate) static SPAN_READS: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// `of`, in order and with those that touch joined.
+fn joined(of: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut sorted: Vec<(usize, usize)> = of.iter().copied().filter(|&(a, b)| a < b).collect();
+    sorted.sort_unstable();
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(sorted.len());
+    for (a, b) in sorted {
+        match out.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => out.push((a, b)),
+        }
+    }
+    out
+}
+
+/// A change of mapping is to begin that may unmap `of` for its moment: no
+/// named read of them begins from now on, and those under way are waited
+/// for. Its number, for [`undeclare`].
+fn declare(of: &[(usize, usize)]) -> u64 {
+    let mut spans = SPANS.lock().unwrap_or_else(|e| e.into_inner());
+    spans.last += 1;
+    let number = spans.last;
+    spans.changing.push((number, joined(of)));
+    while spans.read(number) {
+        spans = SPANS_MOVED.wait(spans).unwrap_or_else(|e| e.into_inner());
+    }
+    number
+}
+
+/// Change `number` is done.
+fn undeclare(number: u64) {
+    let mut spans = SPANS.lock().unwrap_or_else(|e| e.into_inner());
+    spans.changing.retain(|(n, _)| *n != number);
+    drop(spans);
+    SPANS_MOVED.notify_all();
+}
+
 /// What the runtime holds while it changes what title memory shows
 /// ([`title_memory_remapping`]).
-pub struct Remapping(#[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()>);
+pub struct Remapping(
+    #[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()>,
+    /// Its number among the changes that declared what they touch ([`SPANS`]).
+    u64,
+);
 
 impl Drop for Remapping {
     fn drop(&mut self) {
@@ -2812,6 +2952,9 @@ impl Drop for Remapping {
             guards().changing.clear();
         }
         CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // What it took away is back: named reads of it may begin (the others
+        // when the lock goes, right after this).
+        undeclare(self.1);
     }
 }
 
@@ -2950,6 +3093,16 @@ pub(crate) fn lost(what: &'static str, at: usize, len: usize) {
 /// place is under way and none begins ([`title_memory_reading`]). Taken
 /// around the whole change, the unmapping and the mapping again.
 pub fn title_memory_remapping() -> Remapping {
+    // Nothing said of what it touches: everything.
+    title_memory_remapping_of(&[(0, usize::MAX)])
+}
+
+/// [`title_memory_remapping`], for a change that unmaps nothing outside `of`
+/// (first byte, past the last) for its moment: every view that holds a page
+/// it changes, whole (a page of a longer view takes the view away and brings
+/// the rest back). Reads in place that named a range outside `of` go on
+/// beside it ([`title_memory_reading_range`]); all others wait as before.
+pub fn title_memory_remapping_of(of: &[(usize, usize)]) -> Remapping {
     // For the title's own threads ([`came_back`]).
     install();
     let met = MET.load(std::sync::atomic::Ordering::Relaxed);
@@ -2960,10 +3113,65 @@ pub fn title_memory_remapping() -> Remapping {
             tracing::info!(met, "accesses of title threads that waited for a change of mapping");
         }
     }
+    // The named reads of what it touches end first, and none begins; then
+    // the reads that named nothing.
+    let number = declare(of);
     let changing = MAPPING.write().unwrap_or_else(|e| e.into_inner());
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     CHANGING.set((true, false));
-    Remapping(changing)
+    Remapping(changing, number)
+}
+
+/// What a read of a range of title memory in place holds
+/// ([`title_memory_reading_range`]).
+pub enum RangeReading {
+    /// As [`title_memory_reading`]: no change of mapping at all meanwhile.
+    Whole(#[allow(dead_code)] Reading),
+    /// The range, noted in [`SPANS`]: no change that touches it meanwhile.
+    Range(usize, usize),
+}
+
+impl Drop for RangeReading {
+    fn drop(&mut self) {
+        let RangeReading::Range(start, end) = *self else {
+            return;
+        };
+        let mut spans = SPANS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = spans.reading.iter().position(|&r| r == (start, end)) {
+            spans.reading.swap_remove(at);
+        }
+        let waited_for = !spans.changing.is_empty();
+        drop(spans);
+        if waited_for {
+            SPANS_MOVED.notify_all();
+        }
+    }
+}
+
+/// For reading `[at, at + len)` of title memory in place: until what it
+/// returns is dropped, the runtime changes no mapping that touches the range,
+/// so memory found mapped there stays mapped. A change elsewhere goes on
+/// beside the read ([`remap_spans`]; without it this is
+/// [`title_memory_reading`]). Not to be taken by a thread that holds another
+/// of these or a [`Reading`], nor held across anything that maps title memory.
+pub fn title_memory_reading_range(at: usize, len: usize) -> RangeReading {
+    if !remap_spans() {
+        return RangeReading::Whole(title_memory_reading());
+    }
+    let (start, end) = (at, at.saturating_add(len.max(1)));
+    let count = |i: usize| SPAN_READS[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    count(0);
+    let mut spans = SPANS.lock().unwrap_or_else(|e| e.into_inner());
+    if spans.changes(start, end) {
+        count(2);
+        while spans.changes(start, end) {
+            spans = SPANS_MOVED.wait(spans).unwrap_or_else(|e| e.into_inner());
+        }
+    } else if !spans.changing.is_empty() {
+        count(1);
+    }
+    spans.reading.push((start, end));
+    RangeReading::Range(start, end)
 }
 
 /// What a read of title memory in place holds ([`title_memory_reading`]).
@@ -3035,11 +3243,25 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
-    crate::shadow::write_combined_freed(at, len);
+    let mut alloc_end = None;
+    let resolve_end = |cached: &mut Option<usize>| -> usize {
+        if at == 0 {
+            return 0;
+        }
+        *cached.get_or_insert_with(|| allocation_end(at, at))
+    };
+    let wc_len = if len != 0 {
+        len
+    } else if crate::shadow::has_memory_classes() {
+        resolve_end(&mut alloc_end).saturating_sub(at)
+    } else {
+        0
+    };
+    crate::shadow::write_combined_freed(at, wc_len);
     if len != 0 {
         forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     } else if VIEWS.any(at / BLOCK, at / BLOCK + 1) {
-        forget_views(at / BLOCK, allocation_end(at, at).div_ceil(BLOCK).max(at / BLOCK + 1));
+        forget_views(at / BLOCK, resolve_end(&mut alloc_end).div_ceil(BLOCK).max(at / BLOCK + 1));
     }
     let mut g = guards();
     let first = at / BLOCK;
@@ -3135,7 +3357,7 @@ fn title_memory_changed(at: usize, len: usize) -> std::sync::RwLockWriteGuard<'s
 /// Registers the handler that takes writes to guarded blocks, once, ahead
 /// of the crash reporter's.
 pub(crate) fn install() {
-    use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
+    use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS, STATUS_GUARD_PAGE_VIOLATION};
     use windows_sys::Win32::System::Diagnostics::Debug::{
         AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH,
         EXCEPTION_POINTERS,
@@ -3161,7 +3383,14 @@ pub(crate) fn install() {
             || r.ExceptionInformation[0] != WRITE
         {
             return match ours {
-                Some(exit) => fail(exit),
+                Some(exit) => {
+                    // A guard page of title memory fails the copy as the kernel's read would: the
+                    // fault cleared its guard flag, so it is set again (or counted, if it cannot be).
+                    if r.ExceptionCode == STATUS_GUARD_PAGE_VIOLATION {
+                        rearm_guard((r.NumberParameters >= 2).then(|| r.ExceptionInformation[1]));
+                    }
+                    fail(exit)
+                }
                 None if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
                     && r.NumberParameters >= 2
                     && r.ExceptionInformation[0] == READ
@@ -3226,6 +3455,44 @@ pub(crate) fn install() {
     ONCE.call_once(|| unsafe {
         AddVectoredExceptionHandler(1, Some(on_write));
     });
+}
+
+/// Sets the guard flag again on the page holding `at` (the address the fault reported, if it did),
+/// with the protection the page has now: the fault cleared the flag. False, and counted by
+/// [`not_rearmed`], if the address is not known, the page is not committed any more, or its
+/// protection cannot be set.
+fn rearm_guard(at: Option<usize>) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, VirtualProtect, VirtualQuery,
+    };
+    let done = at.is_some_and(|at| {
+        let page = at / KERNEL_PAGE * KERNEL_PAGE;
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let mut old = 0;
+        // SAFETY: valid out pointers of the right size; one committed page.
+        unsafe {
+            VirtualQuery(page as *const _, &mut info, size_of_val(&info)) != 0
+                && info.State == MEM_COMMIT
+                && VirtualProtect(page as *const _, KERNEL_PAGE, info.Protect | PAGE_GUARD, &mut old) != 0
+        }
+    });
+    if !done {
+        not_rearmed(at);
+    }
+    done
+}
+
+/// Guard pages that a copy stopped at and that could not be guarded again.
+static NOT_REARMED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn not_rearmed(at: Option<usize>) {
+    if NOT_REARMED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+        tracing::warn!(
+            at = format_args!("{:#x}", at.unwrap_or(0)),
+            "guard not re-armed: a copy of title memory took a guard page and it could not be set again (0: no address)"
+        );
+    }
 }
 
 /// Whether `at` is committed read-write memory now.
@@ -4993,5 +5260,237 @@ mod many_askers_tests {
         BITS.clear(511);
         assert!(!BITS.all(300, 700) && BITS.all(300, 511) && BITS.all(512, 700));
         assert!(!BITS.all(1 << 40, (1 << 40) + 1), "outside the address space");
+    }
+}
+
+#[cfg(test)]
+mod rearm_tests {
+    use super::*;
+    use std::sync::atomic::Ordering::Relaxed;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_READWRITE,
+        VirtualAlloc, VirtualFree, VirtualQuery,
+    };
+
+    #[test]
+    fn a_page_that_cannot_be_guarded_again_is_counted() {
+        // SAFETY: a fresh page of our own.
+        let page = unsafe { VirtualAlloc(std::ptr::null(), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(page, 0);
+        let before = NOT_REARMED.load(Relaxed);
+        assert!(rearm_guard(Some(page)));
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: a valid out pointer of the right size.
+        assert_ne!(unsafe { VirtualQuery(page as *const _, &mut info, size_of_val(&info)) }, 0);
+        assert_ne!(info.Protect & PAGE_GUARD, 0, "a committed page is guarded again");
+        // SAFETY: our page; decommitted, it is reserved and not committed.
+        unsafe { VirtualFree(page as *mut _, 4096, MEM_DECOMMIT) };
+        assert!(!rearm_guard(Some(page)), "a page that is not committed cannot be guarded");
+        assert!(!rearm_guard(None), "a fault that gave no address");
+        assert_eq!(NOT_REARMED.load(Relaxed), before + 2);
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(page as *mut _, 0, MEM_RELEASE) };
+    }
+}
+
+#[cfg(test)]
+mod remap_span_tests {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    const FAR: usize = 0x7a00_0000_0000;
+
+    fn beside(f: impl FnOnce() + Send + 'static) -> (std::thread::JoinHandle<()>, mpsc::Receiver<()>) {
+        let (done, wait) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            f();
+            let _ = done.send(());
+        });
+        (thread, wait)
+    }
+
+    #[test]
+    fn a_named_read_and_a_change_of_its_memory_wait_for_each_other() {
+        use super::{title_memory_reading_range, title_memory_remapping_of};
+        let changing = title_memory_remapping_of(&[
+            (FAR, FAR + 0x1_0000),
+            (FAR + 0x4_0000, FAR + 0x5_0000),
+        ]);
+        let (touched, done) = beside(|| drop(title_memory_reading_range(FAR + 0x4_ffff, 16)));
+        assert!(
+            done.recv_timeout(Duration::from_millis(100)).is_err(),
+            "a read began in memory being changed"
+        );
+        drop(changing);
+        done.recv_timeout(Duration::from_secs(60))
+            .expect("the read went on after the change");
+        touched.join().unwrap();
+
+        const AT: usize = FAR + 0x100_0000;
+        let reading = title_memory_reading_range(AT + 0x1_0000, 0x2_0000);
+        let (touching, done) = beside(|| drop(title_memory_remapping_of(&[(AT + 0x2_0000, AT + 0x3_0000)])));
+        assert!(
+            done.recv_timeout(Duration::from_millis(100)).is_err(),
+            "the mapping changed under a named read"
+        );
+        drop(reading);
+        done.recv_timeout(Duration::from_secs(60))
+            .expect("the change went on after the read");
+        touching.join().unwrap();
+    }
+
+    #[test]
+    fn only_what_touches_waits() {
+        use super::{Spans, joined};
+        let mut spans = Spans {
+            last: 2,
+            changing: Vec::new(),
+            reading: Vec::new(),
+        };
+        spans
+            .changing
+            .push((1, joined(&[(0x1_0000, 0x2_0000), (0x4_0000, 0x5_0000)])));
+        assert!(!spans.changes(0x2_0000, 0x4_0000));
+        assert!(!spans.changes(0, 0x1_0000) && !spans.changes(0x5_0000, 0x6_0000));
+        assert!(
+            spans.changes(0x1_ffff, 0x2_0000)
+                && spans.changes(0x3_ffff, 0x4_0001)
+                && spans.changes(0, usize::MAX)
+        );
+        spans.reading.push((0x2_0000, 0x4_0000));
+        assert!(!spans.read(1));
+        spans.reading.push((0x4_8000, 0x4_8010));
+        assert!(spans.read(1));
+        spans.changing.push((2, joined(&[(0, usize::MAX)])));
+        assert!(spans.read(2) && spans.changes(0x2_0000, 0x2_0001));
+        spans.reading.clear();
+        assert!(!spans.read(1) && !spans.read(2));
+        assert!(!spans.read(7));
+    }
+
+    #[test]
+    fn declared_spans_are_joined() {
+        use super::joined;
+        assert_eq!(
+            joined(&[(30, 40), (10, 20), (20, 25), (5, 5), (38, 50)]),
+            vec![(10, 25), (30, 50)]
+        );
+        assert_eq!(joined(&[(0, usize::MAX), (7, 9)]), vec![(0, usize::MAX)]);
+        assert!(joined(&[]).is_empty());
+    }
+}
+
+/// What a submission asks about together (`VICTORY_ASK_NEAR`, ported from `ReVIctory` `9548f07e`).
+#[cfg(test)]
+mod near_tests {
+    use super::*;
+    use windows_sys::Win32::System::Memory::*;
+
+    fn rng(seed: &mut u64, n: usize) -> usize {
+        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (*seed >> 33) as usize % n.max(1)
+    }
+
+    #[test]
+    fn ranges_in_another_are_left_out_and_no_others() {
+        assert_eq!(
+            not_in_another(vec![(5, 9), (1, 4), (5, 7), (1, 4), (2, 3), (6, 12), (12, 13)]),
+            [(1, 4), (5, 9), (6, 12), (12, 13)]
+        );
+        let mut seed = 5;
+        for _ in 0..2000 {
+            let all: Vec<(usize, usize)> = (0..rng(&mut seed, 12))
+                .map(|_| {
+                    let a = rng(&mut seed, 30);
+                    (a, a + 1 + rng(&mut seed, 9))
+                })
+                .collect();
+            let kept = not_in_another(all.clone());
+            assert!(all.iter().all(|r| kept.iter().any(|k| k.0 <= r.0 && r.1 <= k.1)), "{all:?} {kept:?}");
+            assert!(kept.iter().all(|k| all.contains(k)));
+            assert!(kept
+                .iter()
+                .enumerate()
+                .all(|(i, k)| kept.iter().enumerate().all(|(j, o)| i == j || !(o.0 <= k.0 && k.1 <= o.1))));
+        }
+    }
+
+    fn rounds(near: bool, lose: bool, seed: u64) -> usize {
+        const N: usize = 24 << 20;
+        NEAR_IN_TEST.set(Some(near));
+        // SAFETY: fresh reservations, given back at the end.
+        let of = || unsafe { VirtualAlloc(std::ptr::null(), N, MEM_RESERVE | MEM_COMMIT | 0x20_0000, PAGE_READWRITE) } as usize;
+        let memory = [of(), of()];
+        assert!(memory.iter().all(|&m| m != 0));
+        struct Copy {
+            at: usize,
+            pages: usize,
+            held: Vec<u8>,
+            taken: Vec<u64>,
+        }
+        let mut seed = seed;
+        let mut copies: Vec<Copy> = (0..40)
+            .map(|_| {
+                let pages = 1 + rng(&mut seed, 24);
+                let first = rng(&mut seed, N / PAGE - pages);
+                Copy {
+                    at: memory[rng(&mut seed, 2)] + first * PAGE,
+                    pages,
+                    held: vec![0; pages * 16],
+                    taken: vec![0; pages],
+                }
+            })
+            .collect();
+        let mut wrong = 0;
+        for round in 1..120u32 {
+            for _ in 0..1 + rng(&mut seed, 40) {
+                let at = memory[rng(&mut seed, 2)] + rng(&mut seed, N / 4096) * 4096;
+                // SAFETY: inside the reservations.
+                unsafe { (at as *mut u8).write_volatile(1 + (round % 250) as u8) };
+            }
+            let some: Vec<usize> = (0..copies.len()).filter(|_| rng(&mut seed, 4) == 0).collect();
+            let ranges: Vec<(usize, usize)> = some.iter().map(|&i| (copies[i].at, copies[i].at + copies[i].pages * PAGE)).collect();
+            if lose {
+                // SAFETY: as above.
+                unsafe { ResetWriteWatch(memory[0] as *const _, N) };
+            }
+            ask_once(&ranges);
+            for &i in &some {
+                let c = &mut copies[i];
+                let (now, notes) = writes(c.at, c.at + c.pages * PAGE, false).expect("write-watched");
+                for (page, w) in notes {
+                    let k = page - c.at / PAGE;
+                    if w > c.taken[k] {
+                        for part in 0..16 {
+                            // SAFETY: as above.
+                            c.held[k * 16 + part] = unsafe { ((c.at + k * PAGE + part * 4096) as *const u8).read_volatile() };
+                        }
+                        c.taken[k] = now;
+                    }
+                }
+                // SAFETY: as above.
+                let is = (0..c.pages * 16).all(|k| c.held[k] == unsafe { ((c.at + k * 4096) as *const u8).read_volatile() });
+                wrong += usize::from(!is);
+            }
+            ask_once_end();
+            ask_ahead_done();
+        }
+        NEAR_IN_TEST.set(None);
+        for m in memory {
+            // SAFETY: the reservations made above.
+            unsafe { VirtualFree(m as *mut _, 0, MEM_RELEASE) };
+        }
+        wrong
+    }
+
+    #[test]
+    fn what_lies_between_the_ranges_asked_about_is_found_by_whoever_refreshes_it() {
+        static ONE: Mutex<()> = Mutex::new(());
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        for seed in 1..6 {
+            assert_eq!(rounds(true, false, seed), 0, "seed {seed}");
+            assert_eq!(rounds(false, false, seed), 0, "seed {seed}, as before");
+        }
+        assert!(rounds(true, true, 9) > 100, "the control");
     }
 }

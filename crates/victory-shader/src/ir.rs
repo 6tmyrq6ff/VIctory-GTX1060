@@ -274,6 +274,24 @@ fn unspill(
     lanes: u8,
     vgprs: u16,
 ) -> Vec<(usize, u8, u8)> {
+    // Nothing is parked in a lane unless the code has a save or a restore of one.
+    if !list
+        .iter()
+        .any(|i| matches!(i.name(), Some("v_writelane_b32" | "v_readlane_b32")))
+    {
+        return Vec::new();
+    }
+    unspill_scan(list, flows, leaders, wave64, lanes, vgprs)
+}
+
+fn unspill_scan(
+    list: &mut [gfx10::Instruction],
+    flows: &[Flow],
+    leaders: &[usize],
+    wave64: bool,
+    lanes: u8,
+    vgprs: u16,
+) -> Vec<(usize, u8, u8)> {
     /// `v_writelane_b32 vN, sX, K` / `v_readlane_b32 sX, vN, K`: (save, N, X, K).
     fn parked(inst: &gfx10::Instruction, fields: &Fields) -> Option<(bool, u8, u8, u32)> {
         let Fields::Valu(v) = fields else { return None };
@@ -665,9 +683,9 @@ fn rename(mut blocks: Vec<Block>, wave64: bool, vgprs: u16) -> Program {
                 current[index(*reg)] = *v;
             }
         }
-        outs[b] = members(&live_out[b])
-            .map(|reg| (reg, current[index(reg)]))
-            .collect();
+        let mut out = Vec::with_capacity(count(&live_out[b]));
+        out.extend(members(&live_out[b]).map(|reg| (reg, current[index(reg)])));
+        outs[b] = out;
     }
     for block in &mut blocks {
         for phi in &mut block.phis {
@@ -1090,11 +1108,24 @@ fn contains(set: &RegSet, reg: Reg) -> bool {
     set[i / 64] >> (i % 64) & 1 != 0
 }
 
-/// In [`Reg`] order, which is also index order.
+/// In [`Reg`] order, which is also index order. A word at a time.
 fn members(set: &RegSet) -> impl Iterator<Item = Reg> + '_ {
-    (0..REGS)
-        .filter(|&i| set[i / 64] >> (i % 64) & 1 != 0)
-        .map(reg_at)
+    set.iter().enumerate().flat_map(|(w, &word)| {
+        let valid = REGS - w * 64;
+        let mut bits = if valid < 64 { word & ((1 << valid) - 1) } else { word };
+        std::iter::from_fn(move || {
+            (bits != 0).then(|| {
+                let i = w * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                reg_at(i)
+            })
+        })
+    })
+}
+
+/// How many registers `set` holds.
+fn count(set: &RegSet) -> usize {
+    set.iter().map(|w| w.count_ones() as usize).sum()
 }
 
 /// `outs` is sorted by register, and holds every register live out.

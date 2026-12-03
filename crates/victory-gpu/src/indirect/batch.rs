@@ -56,9 +56,13 @@ uint load(uint source, uint at) {
 }
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+    // Everything the pass reads before the records, read at once: the count,
+    // this thread's job (in-bounds for every thread of the pass: JOBS threads)
+    // and the budget as the pass begins.
     uint count = jobs.Load(0);
+    uint4 job = jobs.Load4(16 + id.x * 16);
+    uint seen = budget[0];
     bool active = id.x < count;
-    uint4 job = uint4(0, 0, 0, 0);
     uint record[5] = {0, 0, 0, 0, 0};
     uint cost = 0;
     uint asked = 0;
@@ -70,7 +74,6 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     }
     // As the clamp of one execution (`super::SOURCE`) bounds them.
     if (active) {
-        job = jobs.Load4(16 + id.x * 16);
         kind = (job.x >> 4) & 15;
         words = min((job.x >> 8) & 15, 5);
         for (uint w = 0; w < words; w++) {
@@ -116,10 +119,38 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint first = id.x - gi;
     uint n = count > first ? min(64u, count - first) : 0u;
     if (gi == 0 && n > 0) {
-        uint before;
-        InterlockedOr(budget[0], 0, before);
+        uint before = seen;
+        // With at most one group's jobs this group is the only one of the pass
+        // charging the budget, and the pass begins after earlier shader writes:
+        // when every record fits in what is left, add them all in one atomic.
+        bool charged = false;
+        if (count <= 64u && seen < BUDGET) {
+            uint left = BUDGET - seen;
+            uint total = 0;
+            bool all_fit = true;
+            for (uint j = 0; j < n; j++) {
+                uint c = costs[j];
+                if (c > 0 && all_fit) {
+                    if (c <= left - total) {
+                        total += c;
+                    } else {
+                        all_fit = false;
+                    }
+                }
+            }
+            if (all_fit) {
+                if (total > 0) {
+                    uint ignored;
+                    InterlockedAdd(budget[0], total, ignored);
+                }
+                charged = true;
+            }
+        }
+        if (!charged) {
+            InterlockedOr(budget[0], 0, before);
+        }
         // No `[allow_uav_condition]`: Wine's compiler stops at it.
-        while (before < BUDGET) {
+        while (!charged && before < BUDGET) {
             uint next = before;
             for (uint j = 0; j < n; j++) {
                 uint c = costs[j];

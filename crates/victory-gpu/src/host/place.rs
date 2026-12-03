@@ -47,8 +47,70 @@ pub(super) fn on() -> bool {
 const MOST: usize = 8 << 20;
 
 /// Since the last frame-rate line: copies at their place, their bytes, those
-/// out of a host copy, and texture copies out of one.
-pub(super) static STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// out of a host copy, texture copies out of one, and fills taken out of a
+/// copy's source ([`Sources`]).
+pub(super) static STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// Whether a fill of upload memory behind a copy at its place in the same
+/// list, all of whose bytes that copy put, takes them from the copy's source
+/// (`VICTORY_PLACED_THROUGH`, on; `0`: from where the copy puts them, as
+/// before; ported from `ReVIctory` `5e22f833`). Eliminates 16-32 ms stalls
+/// waiting for all GPU flights to land before filling constant buffers.
+fn through() -> bool {
+    crate::toggled!("VICTORY_PLACED_THROUGH")
+}
+
+fn meet(a: usize, n: usize, b: usize, m: usize) -> bool {
+    a < b + m && b < a + n
+}
+
+/// A list's copies at their place (destination, source, bytes; the oldest
+/// first) that nothing the list does in title memory since has touched.
+#[derive(Default)]
+pub(super) struct Sources(Vec<(usize, usize, usize)>);
+
+impl Sources {
+    /// The list writes title memory at `[at, at + len)`.
+    pub(super) fn written(&mut self, at: usize, len: usize) {
+        if !self.0.is_empty() {
+            self.0.retain(|&(dst, src, n)| !meet(dst, n, at, len) && !meet(src, n, at, len));
+        }
+    }
+
+    /// The list may write title memory anywhere.
+    pub(super) fn gone(&mut self) {
+        self.0.clear();
+    }
+
+    /// The list copies at its place.
+    fn copied(&mut self, dst: usize, src: usize, len: usize) {
+        self.written(dst, len);
+        let from = self.from(src, len).unwrap_or(src);
+        if !meet(dst, len, src, len) && !meet(dst, len, from, len) {
+            self.0.push((dst, from, len));
+        }
+    }
+
+    /// Where `[src, src + len)` was copied from, if one copy put all of it.
+    fn from(&self, src: usize, len: usize) -> Option<usize> {
+        let &(dst, from, n) = self.0.iter().rev().find(|&&(dst, _, n)| meet(dst, n, src, len))?;
+        (dst <= src && src + len <= dst + n).then(|| from + (src - dst))
+    }
+
+    /// Where a fill of `[src, src + len)` takes its bytes.
+    pub(super) fn of(&self, src: usize, len: usize) -> usize {
+        if self.0.is_empty() || len == 0 || !through() {
+            return src;
+        }
+        match self.from(src, len) {
+            Some(from) => {
+                STATS[4].fetch_add(1, Ordering::Relaxed);
+                from
+            }
+            None => src,
+        }
+    }
+}
 
 /// What the CPU does at submission for a copy at its place in a list.
 pub(super) struct Placed {
@@ -186,6 +248,24 @@ unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList) {
     }
 }
 
+/// After a copy at its place: its destination back to the common state, then
+/// [`wait_for_all`]. The copy promoted the destination to `COPY_DEST`, a write
+/// state, and a write promotion holds to the end of the `ExecuteCommandLists`
+/// call: a root view of the buffer later in the list (the indirect clamp, a
+/// batch) and the compare sent with the lists could not promote it again (the
+/// debug layer's message 538, "COPY_DEST (promoted from COMMON state) ...
+/// invalid for use as a root shader resource").
+///
+/// # Safety
+/// An open list; a live buffer the list's last command copied into.
+unsafe fn dest_back_to_common(host: &Host, list: &ID3D12GraphicsCommandList, buffer: &ID3D12Resource) {
+    // SAFETY: the caller's.
+    unsafe {
+        list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)]);
+        wait_for_all(host, list);
+    }
+}
+
 /// The host copy of `[src, src + len)` if shaders write it: what it holds at
 /// a place in a list is not what title memory holds at submission.
 fn shaders_own(src: usize, len: usize) -> Option<std::sync::Arc<Shadow>> {
@@ -230,7 +310,14 @@ impl HostList {
                     };
                     unsafe {
                         self.list.CopyBufferRegion(&between, 0, &from.buffer, offset, len as u64);
-                        self.list.ResourceBarrier(&[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                        // The host copy was promoted to a copy's source, a
+                        // state it keeps to the end of the call: back to
+                        // common, so that it can be promoted to the
+                        // destination below.
+                        self.list.ResourceBarrier(&[
+                            transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                            transition(&from.buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON),
+                        ]);
                         wait_for_all(host, &self.list);
                         self.list.CopyBufferRegion(&to.buffer, at, &between, 0, len as u64);
                     }
@@ -244,7 +331,8 @@ impl HostList {
             },
             (None, None) => return false,
         }
-        unsafe { wait_for_all(host, &self.list) };
+        // SAFETY: an open list; a live buffer.
+        unsafe { dest_back_to_common(host, &self.list, &to.buffer) };
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(len as u64, Ordering::Relaxed);
         to.gpu_writes(self, dst as u64, len as u64);
@@ -256,6 +344,7 @@ impl HostList {
             shadow: to,
             from: scratch.map(|s| s.2 as usize),
         }));
+        deferred.placed.copied(dst, src, len);
         deferred.title_written();
         self.changed_something();
         true
@@ -294,6 +383,77 @@ impl HostList {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    fn fills_and_copies(told: bool) -> (usize, usize) {
+        let mut seed = 0x1234_5678_9abc_def1u64;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as usize % n
+        };
+        let (mut taken, mut wrong) = (0, 0);
+        for _ in 0..20_000 {
+            let mut memory: Vec<u32> = (0..256).map(|i| i as u32).collect();
+            let mut sources = Sources::default();
+            for _ in 0..12 {
+                let n = 1 + next(24);
+                let (a, b) = (next(256 - n), next(256 - n));
+                match next(4) {
+                    0 | 1 if !meet(a, n, b, n) => {
+                        memory.copy_within(b..b + n, a);
+                        sources.copied(a, b, n);
+                    }
+                    2 => {
+                        (a..a + n).for_each(|k| memory[k] = 1000 + next(1000) as u32);
+                        if told {
+                            sources.written(a, n);
+                        }
+                    }
+                    _ => {
+                        if let Some(from) = sources.from(a, n) {
+                            taken += 1;
+                            wrong += usize::from(memory[from..from + n] != memory[a..a + n]);
+                        }
+                    }
+                }
+            }
+        }
+        (taken, wrong)
+    }
+
+    #[test]
+    fn a_fill_out_of_a_copys_source_has_the_copys_bytes() {
+        let (taken, wrong) = fills_and_copies(true);
+        assert!(taken > 300, "{taken}");
+        assert_eq!(wrong, 0);
+        // The control: not told of what is written, it goes wrong.
+        assert!(fills_and_copies(false).1 > 10);
+    }
+
+    #[test]
+    fn only_a_fill_of_one_copys_bytes_goes_through_it() {
+        let mut s = Sources::default();
+        assert_eq!(s.from(0x1000, 0x10), None);
+        s.copied(0x1000, 0x8000, 0x100);
+        assert_eq!(s.from(0x1000, 0x100), Some(0x8000));
+        assert_eq!(s.from(0x1010, 0x20), Some(0x8010));
+        assert_eq!(s.from(0x10f0, 0x20), None, "half of it");
+        assert_eq!(s.from(0x0ff0, 0x20), None);
+        s.copied(0x1100, 0x9000, 0x100);
+        assert_eq!(s.from(0x10f0, 0x20), None);
+        s.copied(0x2000, 0x1020, 0x10);
+        assert_eq!(s.from(0x2000, 0x10), Some(0x8020));
+        s.written(0x8020, 4);
+        assert_eq!((s.from(0x1000, 0x10), s.from(0x2000, 0x10)), (None, None));
+        assert_eq!(s.from(0x1100, 0x10), Some(0x9000));
+        s.gone();
+        assert_eq!(s.from(0x1100, 0x10), None);
+        s.copied(0x3000, 0x3080, 0x100);
+        assert_eq!(s.from(0x3000, 0x10), None);
+    }
+
     /// What copies with two sides cost to make (ignored: a measurement for
     /// `VICTORY_CARD_ALL`): buffers of 64 KiB on the card and in the PC's
     /// memory.

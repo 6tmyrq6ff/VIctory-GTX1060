@@ -110,6 +110,8 @@ pub(super) struct Memory {
     buffer: ID3D12Resource,
     data: usize,
     size: u64,
+    /// When its submission came back (`crate::host::now_ms`).
+    used: u64,
 }
 
 // SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
@@ -180,15 +182,51 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
         buffer,
         data: data as usize,
         size,
+        used: 0,
     })
 }
 
 /// The submission has run.
-pub(super) fn give_back(memory: Memory) {
+pub(super) fn give_back(mut memory: Memory) {
+    memory.used = super::now_ms();
     let dropped = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         spare.push(memory);
         trim_to_limit(&mut spare, kept(), |m| m.size)
+    };
+    drop(dropped);
+}
+
+/// Trims upload buffers unused for >= 10 s beyond a small keep floor
+/// (`VICTORY_TRIM_IDLE`, on by default; ported from `ReVIctory` `a64e9586`)
+/// so opening-cutscene staging spikes do not linger in RAM/Shared GPU memory.
+pub(super) fn trim_idle() {
+    if !crate::toggled!("VICTORY_TRIM_IDLE") {
+        return;
+    }
+    let keep = if on_card() || !crate::residency::limited_host_ram() {
+        64 << 20
+    } else {
+        32 << 20
+    };
+    let dropped = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let now = super::now_ms();
+        let mut order: Vec<usize> = (0..spare.len())
+            .filter(|&i| now.saturating_sub(spare[i].used) >= 10_000)
+            .collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(spare[i].size));
+        let mut left: u64 = spare.iter().map(|m| m.size).sum();
+        let mut go = Vec::new();
+        for i in order {
+            if left <= keep {
+                break;
+            }
+            left = left.saturating_sub(spare[i].size);
+            go.push(i);
+        }
+        go.sort_unstable_by_key(|&i| std::cmp::Reverse(i));
+        go.into_iter().map(|i| spare.remove(i)).collect::<Vec<_>>()
     };
     drop(dropped);
 }

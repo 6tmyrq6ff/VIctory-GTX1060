@@ -19,7 +19,7 @@ const S_ENDPGM: u32 = 0xBF81_0000;
 /// the result to dword 0 of the raw UAV.
 /// `skip`: the branch past the body when no thread is below s0: `s_cbranch_execz`, or
 /// `s_cbranch_scc0` on the SCC `s_and_saveexec` sets ("some lane is left").
-fn program(skip: u32) -> NativeProgram {
+pub(super) fn program(skip: u32) -> NativeProgram {
     let mut words = vec![
         0x7E0A_0281, // v_mov_b32 v5, 1
         0x2C0C_0081, // v_lshrrev_b32 v6, 1, v0
@@ -45,7 +45,7 @@ fn native(body: &[u32]) -> NativeProgram {
 }
 
 /// The same for a console of 32-lane waves when `wave64` is not set, with `threads` threads.
-fn native_of(body: &[u32], wave64: bool, threads: u32) -> NativeProgram {
+pub(super) fn native_of(body: &[u32], wave64: bool, threads: u32) -> NativeProgram {
     let mut words = vec![
         0xBE85_0380, // s_mov_b32 s5, 0
         0x3D << 26 | 0x02 << 18 | 8 << 6 | 2,
@@ -737,4 +737,76 @@ fn the_lanes_past_a_count_of_threads_do_not_run() {
             assert_eq!(word, u32::from(i < active) + u32::from(i + 64 < active), "count {count}, word {i}");
         }
     }
+}
+
+/// A 1-D wave64 group (`[128, 1, 1]`) on a 32-lane host needs no entry ticket
+/// barrier or LDS atomic: each host wave already has a consecutive run of flat
+/// thread IDs, and every console thread 0..127 writes its own slot. A 2-D group
+/// (`[16, 8, 1]`) keeps the entry ticket barrier.
+#[test]
+fn one_d_wave64_group_skips_entry_ticket_barrier_and_keeps_thread_ids() {
+    let words = [
+        0xD765_0003,
+        0x0001_007E, // v_mbcnt_lo_u32_b32 v3, exec_lo, 0 (triggers console_lanes on a 32-lane host)
+        0x4A0A_0081, // v_add_nc_u32 v5, 1, v0
+        0x3408_0082, // v_lshlrev_b32 v4, 2, v0
+        0x38 << 26 | 0x1C << 18 | 1 << 12,
+        0x80 << 24 | 2 << 16 | 5 << 8 | 4, // buffer_store_dword v5, v4, s[8:11], 0 offen
+    ];
+    let mut native_1d = native_of(&words, true, 128);
+    native_1d.io = StageIo::Cs(ComputeIo {
+        rsrc2: 5 << 1,
+        threads: [128, 1, 1],
+    });
+    let mut native_2d = native_1d.clone();
+    native_2d.io = StageIo::Cs(ComputeIo {
+        rsrc2: 5 << 1,
+        threads: [16, 8, 1],
+    });
+    let p_1d = ir::build(&native_1d.code, native_1d.wave64, native_1d.vgprs).expect("ir::build 1d");
+    let p_2d = ir::build(&native_2d.code, native_2d.wave64, native_2d.vgprs).expect("ir::build 2d");
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    lower::TEST_GROUP_SYNCS.set(0);
+    let shader_1d = lowered(&native_1d, &p_1d, &HashSet::new()).expect("lower 1D halves");
+    let syncs_1d = lower::TEST_GROUP_SYNCS.get();
+    lower::TEST_GROUP_SYNCS.set(0);
+    let shader_2d = lowered(&native_2d, &p_2d, &HashSet::new()).expect("lower 2D halves");
+    let syncs_2d = lower::TEST_GROUP_SYNCS.get();
+    lower::TEST_HOST_WAVE.set(was);
+
+    assert_eq!(
+        syncs_1d + 1,
+        syncs_2d,
+        "1-D halves lowering must skip the entry ticket barrier while 2-D keeps it (1D={syncs_1d}, 2D={syncs_2d})"
+    );
+
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        for s in [&shader_1d, &shader_2d] {
+            let mut copy = s.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation failed");
+        }
+    }
+
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else {
+        return;
+    };
+    let want: Vec<u32> = (1..=128).collect();
+    let Ok((root, pso)) = host.compute_pipeline(&shader_1d) else {
+        return;
+    };
+    let ud = vec![0u32; shader_1d.user_data_dwords().max(1) as usize];
+    let out = host
+        .dispatch(
+            &root,
+            &pso,
+            &Dispatch {
+                roots: vec![(0, Root::Constants(ud))],
+                views: &[View::RawUav(128)],
+                samplers: &[],
+                groups: [1, 1, 1],
+            },
+        )
+        .expect("dispatch");
+    assert_eq!(out[0], want, "every 1-D console thread 0..127 must write its own slot");
 }

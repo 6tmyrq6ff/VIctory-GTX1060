@@ -233,6 +233,12 @@ pub(crate) struct HostHeap {
     /// (`VICTORY_QUEUE_MARKS`; on unless `0`, ported from VIctory-NVIDIA 2ad55e65):
     /// lets no-op texture-queue calls return lock-free.
     queued_marks: QueueMarks,
+    /// Whether this heap has its list in [`PAGE_WRITTEN`] (from its first
+    /// placed texture on; taken out when the heap goes).
+    page_writes_kept: std::sync::atomic::AtomicBool,
+    /// Physical-page writes retained for one-shot decoration/ped texture
+    /// bakes when `VICTORY_PAGE_WRITES` bit 2 is off (the default).
+    bake_page_written: Mutex<Vec<(u64, u64)>>,
 }
 
 /// Lock-free membership bitmap for `HostHeap::textures` (`VICTORY_QUEUE_MARKS`,
@@ -842,15 +848,11 @@ impl Spans {
 /// Title memory written behind the guards' back whose bytes are there
 /// (DirectStorage's reads into physical pages, at the addresses the title
 /// has them mapped; `crate::watch::title_memory_written`), since a texture
-/// pass last took the ranges ([`page_written`]). Kept apart from
-/// [`REMAPPED`] so that what such writes do is counted by itself.
-static PAGE_WRITTEN: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
-/// Physical-page writes retained specifically for one-shot decoration/ped
-/// texture bakes when `VICTORY_PAGE_WRITES` bit 2 is off (the default): normal
-/// frames stay free of queue flooding while every bake still sees freshly
-/// DirectStorage-streamed texture bytes immediately instead of waiting on
-/// `RECHECK_FRAMES`.
-static BAKE_PAGE_WRITTEN: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+/// pass last took the ranges ([`page_written`]), for each view heap that
+/// holds placed textures (by its `id`). Kept apart from [`REMAPPED`] so
+/// that what such writes do is counted by itself.
+static PAGE_WRITTEN: Mutex<std::collections::BTreeMap<u64, Vec<(u64, u64)>>> =
+    Mutex::new(std::collections::BTreeMap::new());
 
 /// Since the start: such ranges kept for a pass; ranges dropped because no
 /// pass took them; slots of placed textures that held bytes of them when a
@@ -879,19 +881,21 @@ pub(crate) fn page_written(at: usize, len: usize) {
     if end <= SPANNED[0].load(Relaxed) || start >= SPANNED[1].load(Relaxed) {
         return;
     }
-    let mut ranges = PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut heaps = PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
     PAGE_WRITES[0].fetch_add(1, Relaxed);
-    if let Some(last) = ranges.last_mut()
-        && last.1 == start
-    {
-        last.1 = end;
-        return;
+    for ranges in heaps.values_mut() {
+        if let Some(last) = ranges.last_mut()
+            && last.1 == start
+        {
+            last.1 = end;
+            continue;
+        }
+        if ranges.len() >= MOST {
+            PAGE_WRITES[1].fetch_add(ranges.len() as u64, Relaxed);
+            ranges.clear();
+        }
+        ranges.push((start, end));
     }
-    if ranges.len() >= MOST {
-        PAGE_WRITES[1].fetch_add(ranges.len() as u64, Relaxed);
-        ranges.clear();
-    }
-    ranges.push((start, end));
 }
 
 /// Title memory the runtime mapped, unmapped or is about to write since a
@@ -1047,6 +1051,12 @@ pub(crate) struct TextureRecheck {
 #[derive(Default)]
 pub(crate) struct TextureQueue {
     slots: std::collections::BTreeMap<u32, Waiting>,
+    /// The slots indexed by `(due_frame, slot_index)`, kept in sync with
+    /// every change to `slots`: a pass takes only the due slots without
+    /// walking all ~25,000 waiting entries.
+    by_due: std::collections::BTreeSet<(u64, u32)>,
+    /// Counts by [`waiting_kind`]: 0 fresh, 1 waiting for memory, 2 partial.
+    kinds: [u64; 3],
     writes: u64,
     /// Slots held back because the card had no room for the host copy
     /// they need ([`TextureQueue::hold`]), each with the write it was
@@ -1109,6 +1119,28 @@ pub(crate) enum QueueTell {
 }
 
 impl TextureQueue {
+    fn put(&mut self, index: u32, waiting: Waiting) {
+        let (due, kind) = (waiting.due, waiting_kind(&waiting));
+        self.kinds[kind] += 1;
+        if let Some(old) = self.slots.insert(index, waiting) {
+            self.by_due.remove(&(old.due, index));
+            self.kinds[waiting_kind(&old)] -= 1;
+        }
+        self.by_due.insert((due, index));
+    }
+
+    fn moved(&mut self, index: u32, was: u64, now: u64) {
+        if was != now {
+            self.by_due.remove(&(was, index));
+            self.by_due.insert((now, index));
+        }
+    }
+
+    fn reclass(&mut self, was: usize, now: usize) {
+        self.kinds[was] -= 1;
+        self.kinds[now] += 1;
+    }
+
     /// A texture view was written into slot `index` in `frame`, due from
     /// frame `due`. `seen`: it was not written, a draw or the pass made
     /// the host slot from a view the queue may hold already, which then
@@ -1119,15 +1151,20 @@ impl TextureQueue {
         }
         self.writes += 1;
         let write = self.writes;
-        self.slots.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: TextureRecheck::default() });
+        self.put(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: TextureRecheck::default() });
     }
 
     fn remove(&mut self, index: u32) {
-        self.slots.remove(&index);
+        self.take_out(index);
     }
 
     fn take_out(&mut self, index: u32) -> bool {
-        self.slots.remove(&index).is_some()
+        let Some(old) = self.slots.remove(&index) else {
+            return false;
+        };
+        self.by_due.remove(&(old.due, index));
+        self.kinds[waiting_kind(&old)] -= 1;
+        true
     }
 
     /// Take one consistent snapshot of the due slots and the frame counters.
@@ -1136,22 +1173,19 @@ impl TextureQueue {
     fn snapshot(&self, frame: u64, max: usize) -> DueTextures {
         let mut due = DueTextures::default();
         due.census[0] = self.slots.len() as u64;
-        for (&index, w) in &self.slots {
-            let retry = w.mapped > 0 || w.looks > 0;
-            if w.mapped > 0 {
-                due.census[3] += 1;
-            } else if w.looks > 0 {
-                due.census[2] += 1;
-            }
-            if w.due > frame {
-                continue;
-            }
+        due.census[2] = self.kinds[1];
+        due.census[3] = self.kinds[2];
+        for (index, w) in self
+            .by_due
+            .range(..=(frame, u32::MAX))
+            .filter_map(|&(_, index)| self.slots.get(&index).map(|w| (index, w)))
+        {
             due.census[1] += 1;
             due.census[4] = due.census[4].max(frame.saturating_sub(w.written));
             if max == 0 {
                 continue;
             }
-            if retry {
+            if w.mapped > 0 || w.looks > 0 {
                 due.retry.push(DueSlot {
                     index,
                     write: w.write,
@@ -1185,10 +1219,21 @@ impl TextureQueue {
         self.same(index, write)
     }
 
+    /// The queued entry of slot `index` if it is due by `frame`.
+    fn due_by(&self, index: u32, frame: u64) -> Option<DueSlot> {
+        let w = self.slots.get(&index).filter(|w| w.due <= frame)?;
+        Some(DueSlot {
+            index,
+            write: w.write,
+            mapped: w.mapped,
+            checked: (w.checked.fingerprint != 0).then_some(w.checked),
+        })
+    }
+
     /// Slot `index` is up to date: out of the queue until written again.
     fn done(&mut self, index: u32, write: u64) {
         if self.same(index, write).is_some() {
-            self.slots.remove(&index);
+            self.take_out(index);
         }
     }
 
@@ -1196,8 +1241,12 @@ impl TextureQueue {
     /// 4, ... frames, at most `most`.
     fn later(&mut self, index: u32, write: u64, frame: u64, most: u64) {
         if let Some(w) = self.reschedule(index, write) {
+            let (was, kind) = (w.due, waiting_kind(w));
             w.due = frame + (1u64 << w.looks.min(16)).min(most.max(1));
             w.looks = w.looks.saturating_add(1);
+            let (now, now_kind) = (w.due, waiting_kind(w));
+            self.moved(index, was, now);
+            self.reclass(kind, now_kind);
         }
     }
 
@@ -1213,7 +1262,10 @@ impl TextureQueue {
     /// copies go and makes room.)
     fn hold(&mut self, index: u32, write: u64, due: u64) {
         if let Some(w) = self.same(index, write) {
+            let was = w.due;
             w.due = w.due.max(due);
+            let now = w.due;
+            self.moved(index, was, now);
             self.held.insert(index, write);
         }
     }
@@ -1225,7 +1277,10 @@ impl TextureQueue {
         let mut back = 0;
         for (index, write) in held {
             if let Some(w) = self.same(index, write) {
+                let was = w.due;
                 w.due = w.due.min(frame);
+                let now = w.due;
+                self.moved(index, was, now);
                 back += 1;
             }
         }
@@ -1236,7 +1291,11 @@ impl TextureQueue {
     /// not all of it: looked at again from frame `due`.
     fn partly(&mut self, index: u32, write: u64, due: u64, mapped: u64) {
         if let Some(w) = self.reschedule(index, write) {
+            let (was, kind) = (w.due, waiting_kind(w));
             (w.due, w.looks, w.mapped) = (due, 0, mapped.max(1));
+            let now_kind = waiting_kind(w);
+            self.moved(index, was, due);
+            self.reclass(kind, now_kind);
         }
     }
 
@@ -1244,8 +1303,12 @@ impl TextureQueue {
     /// was rewritten during the pass.
     fn recheck(&mut self, index: u32, write: u64, due: u64, checked: TextureRecheck) {
         if let Some(w) = self.reschedule(index, write) {
+            let (was, kind) = (w.due, waiting_kind(w));
             (w.due, w.looks, w.mapped) = (due, 1, 0);
             w.checked = checked;
+            let now_kind = waiting_kind(w);
+            self.moved(index, was, due);
+            self.reclass(kind, now_kind);
         }
     }
 
@@ -1267,7 +1330,7 @@ impl TextureQueue {
         self.writes += 1;
         let write = self.writes;
         let due = self.slots.get(&index).map_or(due, |w| w.due.min(due));
-        self.slots.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: TextureRecheck::default() });
+        self.put(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: TextureRecheck::default() });
     }
 
     /// Bytes of slot `index`'s memory that were mapped at its last upload
@@ -1280,6 +1343,18 @@ impl TextureQueue {
     #[cfg(test)]
     fn census(&self, frame: u64) -> [u64; 5] {
         self.snapshot(frame, 0).census
+    }
+}
+
+/// What a queued slot waits as: 0 never looked at, 1 waiting for its memory
+/// (looked at, nothing uploaded), 2 uploaded in part.
+fn waiting_kind(w: &Waiting) -> usize {
+    if w.mapped > 0 {
+        2
+    } else if w.looks > 0 {
+        1
+    } else {
+        0
     }
 }
 
@@ -1850,6 +1925,14 @@ fn clear_and_count_bits(words: &mut [u64], start: usize, end: usize) -> u32 {
     }
 }
 
+impl Drop for HostHeap {
+    fn drop(&mut self) {
+        if *self.page_writes_kept.get_mut() {
+            PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
+        }
+    }
+}
+
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
         let host = host()?;
@@ -1883,7 +1966,21 @@ impl HostHeap {
         };
         let raw = if sampler { 0 } else { victory_shader::emit::raw_views() };
         let extra = if sampler { 0 } else { dynamic_slots(count, null) };
-        let (heap, count, size) = if null == 0 {
+        // A sampler heap has all 2,048 slots a host allows, whatever the title's count: shaders clamp
+        // a sampler index to 2,047 (`victory-shader`, `emit/shader.rs`), not to the bound heap's own
+        // count, so a smaller heap would let them read past its end. The slots past the title's
+        // count are null point samplers (`fill_null` below makes every slot of the heap one).
+        const SAMPLERS: u32 = 2048;
+        let (heap, count, size) = if sampler {
+            let count = count.min(SAMPLERS);
+            match make(SAMPLERS) {
+                Ok(heap) => (heap, count, SAMPLERS),
+                Err(e) => {
+                    tracing::warn!(error = %e, count, sampler, "no host descriptor heap");
+                    return None;
+                }
+            }
+        } else if null == 0 {
             match make(count + extra) {
                 Ok(heap) => (heap, count, count + extra),
                 Err(e) => {
@@ -1991,6 +2088,8 @@ impl HostHeap {
             },
             spanned: Slots::new((count + extra) as usize),
             queued_marks: QueueMarks::new(if sampler { 0 } else { count as usize }),
+            page_writes_kept: std::sync::atomic::AtomicBool::new(false),
+            bake_page_written: Mutex::default(),
         };
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
@@ -2154,6 +2253,12 @@ impl HostHeap {
         (snapshot.ordered(max), census)
     }
 
+    /// Of `slots`, those in the queue that are due by `frame` (`VICTORY_BAKE_PICKS`).
+    pub(crate) fn texture_slots_due_of(&self, slots: &[u32], frame: u64) -> Vec<DueSlot> {
+        let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        slots.iter().filter_map(|&index| textures.due_by(index, frame)).collect()
+    }
+
     /// Applies a batch of texture-pass queue updates under a single lock.
     pub(crate) fn texture_slots_tell(&self, tells: &[QueueTell]) {
         if tells.is_empty() {
@@ -2180,8 +2285,14 @@ impl HostHeap {
     /// whether memory was noted since a pass last took the notes.
     pub(crate) fn texture_news(&self) -> (u64, bool) {
         let writes = self.textures.lock().unwrap_or_else(|e| e.into_inner()).writes;
-        let noted = |ranges: &Mutex<Vec<(u64, u64)>>| !ranges.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
-        (writes, noted(&REMAPPED) || noted(&PAGE_WRITTEN) || noted(&BAKE_PAGE_WRITTEN))
+        let remapped = !REMAPPED.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        let written = PAGE_WRITTEN
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&self.id)
+            .is_some_and(|ranges| !ranges.is_empty());
+        let baked = !self.bake_page_written.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        (writes, remapped || written || baked)
     }
 
     /// Every title slot of the queue that is due at `frame`, and whether
@@ -2191,10 +2302,12 @@ impl HostHeap {
     pub(crate) fn texture_slots_all_due(&self, frame: u64) -> Vec<(u32, bool)> {
         let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
         textures
-            .slots
-            .iter()
-            .filter(|(_, w)| w.due <= frame)
-            .map(|(&index, w)| (index, w.mapped > 0 || w.checked.fingerprint != 0))
+            .by_due
+            .range(..=(frame, u32::MAX))
+            .filter_map(|&(_, index)| {
+                let w = textures.slots.get(&index)?;
+                Some((index, w.mapped > 0 || w.checked.fingerprint != 0))
+            })
             .collect()
     }
 
@@ -2328,14 +2441,19 @@ impl HostHeap {
     /// are left to their draws. Counted either way; returns how many slots
     /// it made due.
     fn texture_slots_page_written(&self, frame: u64) -> usize {
-        let ranges = std::mem::take(&mut *PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()));
+        let ranges = PAGE_WRITTEN
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&self.id)
+            .map(std::mem::take)
+            .unwrap_or_default();
         if ranges.is_empty() {
             return 0;
         }
         let due = crate::watch::page_writes() & 2 != 0;
         let made_due = self.slots_written_under(&ranges, frame, due)[2];
         if !due {
-            let mut kept = BAKE_PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+            let mut kept = self.bake_page_written.lock().unwrap_or_else(|e| e.into_inner());
             kept.extend(ranges);
             if kept.len() > 256 {
                 join(&mut kept);
@@ -2353,7 +2471,7 @@ impl HostHeap {
     /// writes (DirectStorage completions) immediately (`due = frame`) right
     /// before a one-shot ped/decoration bake draw.
     pub(crate) fn texture_slots_bake_written(&self, frame: u64) -> usize {
-        let mut ranges = std::mem::take(&mut *BAKE_PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut ranges = std::mem::take(&mut *self.bake_page_written.lock().unwrap_or_else(|e| e.into_inner()));
         if ranges.is_empty() {
             return 0;
         }
@@ -3147,6 +3265,9 @@ impl HostHeap {
             });
             match span {
                 Some((start, end, first, held)) => {
+                    if !self.page_writes_kept.swap(true, Relaxed) {
+                        PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).entry(self.id).or_default();
+                    }
                     SPANNED[0].fetch_min(start, Relaxed);
                     SPANNED[1].fetch_max(end, Relaxed);
                     placed.rule = stale_rule();
@@ -3228,6 +3349,33 @@ impl HostHeap {
         }
     }
 
+    /// Gives back many dynamic slot ranges of this host heap under ONE hold of
+    /// `self.next`, eliminating thousands of per-table lock acquisitions per frame
+    /// that contend with recording threads in [`HostHeap::dynamic`].
+    pub(crate) fn release_batch(&self, id: u64, ranges: impl IntoIterator<Item = (u32, u32)>) {
+        if id != self.id {
+            return;
+        }
+        let mut given = 0u32;
+        {
+            let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+            for (first, n) in ranges {
+                let Some(at) = first.checked_sub(self.count) else {
+                    continue;
+                };
+                let start = at as usize;
+                let end = (at.saturating_add(n)).min(self.dynamic) as usize;
+                if start < end {
+                    given += clear_and_count_bits(&mut guard.1, start, end);
+                }
+            }
+        }
+        if given > 0 {
+            self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
+            self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
     /// host cannot.
     pub(crate) fn make_at(&self, index: u32, view: &View) {
@@ -3288,7 +3436,7 @@ impl HostHeap {
                 self.clear_twin(index);
             }
             self.write_stride(index, made.stride_word);
-            self.keep(index, made.kept.clone());
+            self.keep_ref(index, made.kept.as_ref());
             Some(made.listed)
         })
     }
@@ -3366,6 +3514,25 @@ impl HostHeap {
         }
     }
 
+    /// As [`HostHeap::keep`], for a borrowed resource: takes a COM reference only
+    /// when the slot actually switches to a different resource.
+    fn keep_ref(&self, index: u32, resource: Option<&ID3D12Resource>) {
+        let Some(slot) = self.kept.get(index as usize) else {
+            return;
+        };
+        let old = {
+            use windows::core::Interface;
+            let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.as_ref().map(Interface::as_raw) == resource.map(Interface::as_raw) {
+                return;
+            }
+            std::mem::replace(&mut *slot, resource.cloned())
+        };
+        if let Some(old) = old {
+            crate::host::retire_resource(old);
+        }
+    }
+
     /// What slot `index` views.
     fn kept_in(&self, index: u32) -> Option<ID3D12Resource> {
         self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -3403,7 +3570,7 @@ impl HostHeap {
         // (Bound by its handle, not read by index.)
         self.clear_twin(index);
         self.write_stride(index, 1);
-        self.keep(index, Some(buffer.clone()));
+        self.keep_ref(index, Some(buffer));
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
@@ -3451,7 +3618,7 @@ impl HostHeap {
         self.put(index);
         self.clear_twin(index);
         self.write_stride(index, 1);
-        self.keep(index, Some(buffer.clone()));
+        self.keep_ref(index, Some(buffer));
     }
 
     /// Makes slot `index` (a dynamic one) a raw unordered access view of
@@ -3541,7 +3708,7 @@ impl HostHeap {
         self.write_stride(index, 0);
         // After the descriptor: what it showed is let go when nothing shows
         // it any more.
-        self.keep(index, holds.then(|| buffer.clone()));
+        self.keep_ref(index, holds.then_some(buffer));
     }
 
     /// Renderer port 5 (`crate::port_cbv`): makes slot `index` (a dynamic
@@ -3589,7 +3756,7 @@ impl HostHeap {
             host.device.CreateShaderResourceView(buffer, Some(&raw), twin);
         }
         self.twin_made(index, true);
-        self.keep(index, Some(buffer.clone()));
+        self.keep_ref(index, Some(buffer));
         true
     }
 
@@ -5225,6 +5392,22 @@ impl Copied<'_> {
 /// Most of a changed page is as it was: it is looked at sixteen records at a
 /// time.
 fn changed_records(last: &mut [u8], records: &[u8], step: usize, first: u32, out: &mut Vec<u32>) {
+    #[cfg(target_arch = "x86_64")]
+    if step == 32 && last.len() == records.len() && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 is verified above; `last` and `records` have equal length.
+        unsafe { changed_records_avx2_32(last, records, first, out) };
+        return;
+    }
+    changed_records_scalar(last, records, step, first, out);
+}
+
+fn changed_records_scalar(
+    last: &mut [u8],
+    records: &[u8],
+    step: usize,
+    first: u32,
+    out: &mut Vec<u32>,
+) {
     const AT_A_TIME: usize = 16;
     let block = AT_A_TIME * step;
     for (b, (old, new)) in last.chunks_mut(block).zip(records.chunks(block)).enumerate() {
@@ -5240,19 +5423,103 @@ fn changed_records(last: &mut [u8], records: &[u8], step: usize, first: u32, out
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn changed_records_avx2_32(
+    last: &mut [u8],
+    records: &[u8],
+    first: u32,
+    out: &mut Vec<u32>,
+) {
+    use std::arch::x86_64::{
+        __m256i, _mm256_and_si256, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8,
+        _mm256_storeu_si256,
+    };
+
+    let count = last.len() / 32;
+    let dst = last.as_mut_ptr();
+    let src = records.as_ptr();
+    let mut i = 0usize;
+
+    while i + 4 <= count {
+        let base = i * 32;
+        // SAFETY: `i + 4 <= count`, so `base + 128 <= last.len() == records.len()`.
+        unsafe {
+            let o0 = _mm256_loadu_si256(dst.add(base) as *const __m256i);
+            let n0 = _mm256_loadu_si256(src.add(base) as *const __m256i);
+            let o1 = _mm256_loadu_si256(dst.add(base + 32) as *const __m256i);
+            let n1 = _mm256_loadu_si256(src.add(base + 32) as *const __m256i);
+            let o2 = _mm256_loadu_si256(dst.add(base + 64) as *const __m256i);
+            let n2 = _mm256_loadu_si256(src.add(base + 64) as *const __m256i);
+            let o3 = _mm256_loadu_si256(dst.add(base + 96) as *const __m256i);
+            let n3 = _mm256_loadu_si256(src.add(base + 96) as *const __m256i);
+
+            let e0 = _mm256_cmpeq_epi8(o0, n0);
+            let e1 = _mm256_cmpeq_epi8(o1, n1);
+            let e2 = _mm256_cmpeq_epi8(o2, n2);
+            let e3 = _mm256_cmpeq_epi8(o3, n3);
+            let all = _mm256_and_si256(_mm256_and_si256(e0, e1), _mm256_and_si256(e2, e3));
+            if _mm256_movemask_epi8(all) != -1 {
+                if _mm256_movemask_epi8(e0) != -1 {
+                    _mm256_storeu_si256(dst.add(base) as *mut __m256i, n0);
+                    out.push(first + i as u32);
+                }
+                if _mm256_movemask_epi8(e1) != -1 {
+                    _mm256_storeu_si256(dst.add(base + 32) as *mut __m256i, n1);
+                    out.push(first + (i + 1) as u32);
+                }
+                if _mm256_movemask_epi8(e2) != -1 {
+                    _mm256_storeu_si256(dst.add(base + 64) as *mut __m256i, n2);
+                    out.push(first + (i + 2) as u32);
+                }
+                if _mm256_movemask_epi8(e3) != -1 {
+                    _mm256_storeu_si256(dst.add(base + 96) as *mut __m256i, n3);
+                    out.push(first + (i + 3) as u32);
+                }
+            }
+        }
+        i += 4;
+    }
+
+    while i < count {
+        let base = i * 32;
+        // SAFETY: `i < count`, so `base + 32 <= last.len() == records.len()`.
+        unsafe {
+            let o = _mm256_loadu_si256(dst.add(base) as *const __m256i);
+            let n = _mm256_loadu_si256(src.add(base) as *const __m256i);
+            if _mm256_movemask_epi8(_mm256_cmpeq_epi8(o, n)) != -1 {
+                _mm256_storeu_si256(dst.add(base) as *mut __m256i, n);
+                out.push(first + i as u32);
+            }
+        }
+        i += 1;
+    }
+}
+
 #[cfg(test)]
 mod changed_records_tests {
-    use super::changed_records;
+    use super::{changed_records, changed_records_scalar};
 
     #[test]
     fn changed_records_are_those_that_differ_one_by_one() {
-        for (step, count) in [(32usize, 128usize), (32, 2048), (16, 77), (32, 5), (32, 17)] {
+        for (step, count) in [
+            (32usize, 0usize),
+            (32, 1),
+            (32, 3),
+            (32, 4),
+            (32, 5),
+            (32, 17),
+            (32, 128),
+            (32, 2048),
+            (16, 77),
+        ] {
             let mut seed = 7u64;
             let mut random = move || {
                 seed = seed.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(0x1405_7B7E_F767_814F);
                 (seed >> 33) as usize
             };
             let mut last: Vec<u8> = (0..step * count).map(|_| random() as u8).collect();
+            let mut last_scalar = last.clone();
             let mut now = last.clone();
             let mut differ = Vec::new();
             for slot in 0..count {
@@ -5262,9 +5529,13 @@ mod changed_records_tests {
                 }
             }
             let mut out = Vec::new();
+            let mut out_scalar = Vec::new();
             changed_records(&mut last, &now, step, 1000, &mut out);
+            changed_records_scalar(&mut last_scalar, &now, step, 1000, &mut out_scalar);
             assert_eq!(out, differ);
+            assert_eq!(out, out_scalar);
             assert_eq!(last, now);
+            assert_eq!(last, last_scalar);
             out.clear();
             changed_records(&mut last, &now, step, 1000, &mut out);
             assert!(out.is_empty());
@@ -5474,6 +5745,55 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A host sampler heap has all 2,048 slots, whatever the title's count, so a sampler index the
+    /// shader clamps to 2,047 (`victory-shader`, `emit/shader.rs`) stays inside it; the slots past
+    /// the title's count are the null point sampler the heap is filled with. A title heap of 2,048
+    /// keeps all of its slots.
+    #[test]
+    fn sampler_heaps_have_every_slot_the_shaders_can_reach() {
+        let Some(small) = HostHeap::new(true, 16) else { return };
+        // SAFETY: live heap query.
+        assert_eq!(unsafe { small.heap.GetDesc().NumDescriptors }, 2048, "a 16-sampler heap backs 2,048 slots");
+        assert_eq!(small.count, 16);
+        let Some(full) = HostHeap::new(true, 2048) else { return };
+        // SAFETY: live heap query.
+        assert_eq!(unsafe { full.heap.GetDesc().NumDescriptors }, 2048);
+        assert_eq!(full.count, 2048);
+    }
+
+    /// A write behind the guards' back reaches every view heap's texture
+    /// pass, and every heap's bake: the title binds more than one, and the
+    /// first heap's pass took the ranges for all of them.
+    #[test]
+    fn a_page_write_reaches_each_view_heap() {
+        let uploaded = |slot: u32, at: u64| -> Option<HostHeap> {
+            let heap = HostHeap::new(false, 8)?;
+            let mut desc = [0u32; 16];
+            (desc[10], desc[11]) = (at as u32, (at >> 32) as u32);
+            let view = View::Placed(false, [3, 0, 0, 0, 64, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, 0], desc);
+            assert!(heap.note_buffer(slot, Some(&view), false).is_empty());
+            let (queued, write) = heap.texture_slots_due(u64::MAX, 8).0[0];
+            assert_eq!(queued, slot);
+            heap.texture_slot_done(slot, write, None);
+            Some(heap)
+        };
+        let at = 0x7fee_0000_0000u64;
+        let (Some(first), Some(second)) = (uploaded(1, at), uploaded(3, at)) else {
+            return; // no host GPU
+        };
+        page_written(at as usize, 0x1000);
+        for heap in [&first, &second] {
+            heap.texture_slots_page_written(50);
+        }
+        for (heap, slot) in [(&first, 1), (&second, 3)] {
+            if crate::watch::page_writes() & 2 == 0 {
+                assert_eq!(heap.texture_slots_bake_written(51), 1, "slot {slot}'s bake");
+            }
+            let due: Vec<u32> = heap.texture_slots_due(52, 8).0.into_iter().map(|d| d.0).collect();
+            assert_eq!(due, [slot]);
+        }
+    }
 
     /// A view of a host copy that begins at a later level shows the same
     /// levels of it.
@@ -6360,6 +6680,25 @@ mod tests {
         );
         a.release(a.id(), first, 2);
         assert_eq!(a.free.load(std::sync::atomic::Ordering::Relaxed), after_alloc + 2);
+    }
+
+    #[test]
+    fn dynamic_slots_release_batch_frees_multiple_ranges_once() {
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return;
+        };
+        let a = heap.dynamic(3).unwrap();
+        let b = heap.dynamic(5).unwrap();
+        let c = heap.dynamic(2).unwrap();
+        let free_before = heap.free.load(std::sync::atomic::Ordering::Relaxed);
+        // Wrong heap id must be ignored.
+        heap.release_batch(heap.id().wrapping_add(1), [(a, 3), (c, 2)]);
+        assert_eq!(heap.free.load(std::sync::atomic::Ordering::Relaxed), free_before);
+        // Releasing a + c in one batch (even with duplicate entry) frees exactly 5 slots; b stays taken.
+        heap.release_batch(heap.id(), [(a, 3), (c, 2), (a, 3)]);
+        assert_eq!(heap.free.load(std::sync::atomic::Ordering::Relaxed), free_before + 5);
+        heap.release_batch(heap.id(), [(b, 5)]);
+        assert_eq!(heap.free.load(std::sync::atomic::Ordering::Relaxed), free_before + 10);
     }
 
     #[test]

@@ -35,6 +35,17 @@ const SPARE_KEPT: usize = 64;
 /// The same of blocks of staging buffers, which are the PC's memory: run
 /// crash-1 held 5.2 GB of them.
 const STAGING_KEPT: usize = 8;
+/// With `VICTORY_TRIM_IDLE` (on by default; ported from `ReVIctory` `a64e9586`),
+/// cap empty staging blocks at 4 so loading-spike blocks return to RAM promptly.
+const STAGING_TRIMMED: usize = 4;
+
+fn staging_kept() -> usize {
+    if crate::toggled!("VICTORY_TRIM_IDLE") {
+        STAGING_TRIMMED
+    } else {
+        STAGING_KEPT
+    }
+}
 /// How many are kept now.
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 
@@ -48,12 +59,15 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     SPARES.store(limit, Ordering::Relaxed);
     let tick = now();
     // A full pool can become idle while another subsystem needs the VRAM.
-    // A busy allocator observes the new limit on its next allocation or tick.
-    if let Ok(mut pool) = TEXTURES.try_lock() {
+    // Release reclaimed D3D12 heaps/buffers OUTSIDE the pool locks (Darner PR #283).
+    let retired_tex = if let Ok(mut pool) = TEXTURES.try_lock() {
         let tex_limit = if pressure || host_low { limit.min(1) } else { limit };
-        pool.reclaim(tick, tex_limit, true);
-    }
-    if let Ok(mut pool) = STAGING.try_lock() {
+        pool.reclaim(tick, tex_limit, true)
+    } else {
+        Vec::new()
+    };
+    drop(retired_tex);
+    let retired_staging = if let Ok(mut pool) = STAGING.try_lock() {
         let staging_limit = if pressure || crate::residency::critical_commit() {
             0
         } else if host_low || crate::residency::limited_host_ram() {
@@ -61,8 +75,11 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         } else {
             limit
         };
-        pool.reclaim(tick, staging_limit, true);
-    }
+        pool.reclaim(tick, staging_limit, true)
+    } else {
+        Vec::new()
+    };
+    drop(retired_staging);
 }
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
@@ -256,26 +273,44 @@ impl<B: Clone> Pool<B> {
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
     /// part was ever used before; `make` makes a block when none has room.
+    /// Detached empty blocks are appended to `retired` so the caller can drop
+    /// their D3D12 backing objects after releasing the pool lock (Darner PR #283).
+    #[cfg(test)]
     fn take(&mut self, len: u64, align: u64, now: u64, make: impl FnMut() -> Option<B>) -> Option<(Piece, B, bool)> {
-        self.take_ripe(len, align, now, Ripe::ALL, make)
+        let mut retired = Vec::new();
+        self.take_ripe_into(len, align, now, Ripe::ALL, make, &mut retired)
     }
 
-    /// The same from a block that is ripe, if one has room; `make` makes one
-    /// ahead too, when few are empty.
+    #[cfg(test)]
     fn take_ripe(
         &mut self,
         len: u64,
         align: u64,
         now: u64,
         ripe: Ripe,
+        make: impl FnMut() -> Option<B>,
+    ) -> Option<(Piece, B, bool)> {
+        let mut retired = Vec::new();
+        self.take_ripe_into(len, align, now, ripe, make, &mut retired)
+    }
+
+    /// The same from a block that is ripe, if one has room; `make` makes one
+    /// ahead too, when few are empty.
+    fn take_ripe_into(
+        &mut self,
+        len: u64,
+        align: u64,
+        now: u64,
+        ripe: Ripe,
         mut make: impl FnMut() -> Option<B>,
+        retired: &mut Vec<B>,
     ) -> Option<(Piece, B, bool)> {
         // With blocks made ahead, what would be an allocation of its own (and
         // new when the card first reads it) lies in one of those too.
         if len == 0 || len > if ripe.ahead > 0 { BLOCK } else { BLOCK / 2 } {
             return None;
         }
-        self.rested(now);
+        *retired = self.rested(now);
         let mut found = None;
         for (i, block) in self.blocks.iter_mut().enumerate() {
             if let Some(block) = block
@@ -351,12 +386,13 @@ impl<B: Clone> Pool<B> {
     }
 
     /// Makes the pieces that rested long enough free, and lets go of empty
-    /// blocks past [`SPARE`].
-    fn rested(&mut self, now: u64) {
-        self.reclaim(now, SPARES.load(Ordering::Relaxed), false);
+    /// blocks past [`SPARE`]. Returns detached backing objects so the caller
+    /// releases them outside the pool lock (Darner PR #283).
+    fn rested(&mut self, now: u64) -> Vec<B> {
+        self.reclaim(now, SPARES.load(Ordering::Relaxed), false)
     }
 
-    fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) {
+    fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) -> Vec<B> {
         let mut any = false;
         let finished = crate::host::submissions().1;
         while let Some(&(ready, resting, piece)) = self.resting.front()
@@ -368,6 +404,7 @@ impl<B: Clone> Pool<B> {
                 any |= block.free.whole(BLOCK);
             }
         }
+        let mut retired = Vec::new();
         // (Without a piece given back too, once there is less room.)
         let most = limit.min(self.most);
         let previous = std::mem::replace(&mut self.spare, most);
@@ -376,12 +413,15 @@ impl<B: Clone> Pool<B> {
             for block in &mut self.blocks {
                 if block.as_ref().is_some_and(|b| b.free.whole(BLOCK)) {
                     spare += 1;
-                    if spare > most {
-                        *block = None;
+                    if spare > most
+                        && let Some(gone) = block.take()
+                    {
+                        retired.push(gone.memory);
                     }
                 }
             }
         }
+        retired
     }
 
     fn blocks(&self) -> usize {
@@ -434,18 +474,32 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
     }
     // Copies from a buffer begin at multiples of 512.
     let bytes = bytes.next_multiple_of(512);
-    let (piece, memory, again) = lock(&STAGING).take(bytes, 512, now(), || {
-        // Only gate speculative bindless prefetch on staging-pool growth
-        // headroom; table-bound textures and decoration bakes are sampled
-        // immediately and would otherwise read uninitialized/reused VRAM.
-        let speculative = crate::texture::PICKING.get().is_some() && !crate::texture::BAKING.get();
-        if speculative && !crate::residency::allow_staging_growth(false) {
-            return None;
-        }
-        let (buffer, data) = host.upload_buffer(BLOCK)?;
-        crate::host::name(&buffer, || "staging of textures (a block)".into());
-        Some(Upload(buffer, data))
-    })?;
+    let mut retired = Vec::new();
+    let taken = {
+        let mut pool = lock(&STAGING);
+        pool.most = staging_kept();
+        pool.take_ripe_into(
+            bytes,
+            512,
+            now(),
+            Ripe::ALL,
+            || {
+                // Only gate speculative bindless prefetch on staging-pool growth
+                // headroom; table-bound textures and decoration bakes are sampled
+                // immediately and would otherwise read uninitialized/reused VRAM.
+                let speculative = crate::texture::PICKING.get().is_some() && !crate::texture::BAKING.get();
+                if speculative && !crate::residency::allow_staging_growth(false) {
+                    return None;
+                }
+                let (buffer, data) = host.upload_buffer(BLOCK)?;
+                crate::host::name(&buffer, || "staging of textures (a block)".into());
+                Some(Upload(buffer, data))
+            },
+            &mut retired,
+        )
+    };
+    drop(retired);
+    let (piece, memory, again) = taken?;
     let owned = StagingPiece(piece);
     // SAFETY: the piece lies in the block's mapping.
     let data = unsafe { memory.1.add(piece.start as usize) };
@@ -537,15 +591,25 @@ fn made_now(texture: &ID3D12Resource) {
     recent.push_back((texture.as_raw() as usize, now));
 }
 
+const BLOCK_KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
+
+/// Whether `texture` was placed inside a texture pool block (and therefore
+/// needs a D3D12 aliasing barrier before its first upload). Committed textures
+/// do not share heap memory and skip the barrier (`ReVIctory` `da9a8083`).
+pub(crate) fn in_block(texture: &ID3D12Resource) -> bool {
+    let mut size = 0u32;
+    // SAFETY: passing `None` queries presence/size without AddRefing the private COM object.
+    unsafe { texture.GetPrivateData(&BLOCK_KEY, &mut size, None) }.is_ok() && size > 0
+}
+
 /// Makes `texture` give `piece` back when the last reference to it goes.
 fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
-    const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
     let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece }));
     // SAFETY: a COM object of ours with one reference, which this takes and
     // drops at the end; the texture takes its own.
     unsafe {
         let object = IUnknown::from_raw(made.cast());
-        if texture.SetPrivateDataInterface(&KEY, &object).is_err() {
+        if texture.SetPrivateDataInterface(&BLOCK_KEY, &object).is_err() {
             // Never given back: the piece stays taken, nothing is reused
             // under a texture that may be alive.
             std::mem::forget(object);
@@ -581,28 +645,41 @@ pub(crate) unsafe fn texture(
     if info.SizeInBytes == u64::MAX {
         return None;
     }
+    let mut retired = Vec::new();
+    let taken = {
+        let mut pool = lock(&TEXTURES);
+        pool.take_ripe_into(
+            info.SizeInBytes,
+            info.Alignment.max(1),
+            now(),
+            Ripe::now(),
+            || {
+                let desc = D3D12_HEAP_DESC {
+                    SizeInBytes: BLOCK,
+                    Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    Alignment: 0,
+                    Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
+                };
+                let mut heap: Option<ID3D12Heap> = None;
+                // SAFETY: plain creation.
+                if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
+                    crate::residency::allocation_error(&e);
+                    tracing::warn!(error = %e, "no block of texture memory");
+                }
+                if let Some(h) = &heap
+                    && let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device))
+                {
+                    tracing::warn!(error = %e, "a block of texture memory is not resident");
+                    return None;
+                }
+                heap
+            },
+            &mut retired,
+        )
+    };
+    drop(retired);
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    let (piece, heap, again) = lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
-        let desc = D3D12_HEAP_DESC {
-            SizeInBytes: BLOCK,
-            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-            Alignment: 0,
-            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
-        };
-        let mut heap: Option<ID3D12Heap> = None;
-        // SAFETY: plain creation.
-        if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
-            crate::residency::allocation_error(&e);
-            tracing::warn!(error = %e, "no block of texture memory");
-        }
-        if let Some(h) = &heap
-            && let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device))
-        {
-            tracing::warn!(error = %e, "a block of texture memory is not resident");
-            return None;
-        }
-        heap
-    })?;
+    let (piece, heap, again) = taken?;
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: the piece is no one else's; the heap lives while a piece of
     // it is taken.
@@ -800,6 +877,16 @@ mod tests {
         };
         // SAFETY: a valid description.
         let Some(t) = (unsafe { texture(&host.device, &desc, D3D12_RESOURCE_STATE_COMMON) }) else { return };
+        assert!(in_block(&t), "pooled texture must report in_block() == true");
+        // SAFETY: a valid committed texture description on our live device.
+        let mut committed: Option<ID3D12Resource> = None;
+        let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        unsafe {
+            host.device
+                .CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut committed)
+                .unwrap();
+        }
+        assert!(!in_block(&committed.unwrap()), "committed texture must report in_block() == false");
         assert_eq!(crate::host::references(&t), 1, "what the texture holds is no reference to it");
         let resting = || lock(&TEXTURES).resting.len();
         let before = resting();

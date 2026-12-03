@@ -36,9 +36,9 @@ pub(crate) struct Pending {
     queue_state: AtomicU8,
     /// Taken by a worker from [`Queue::slow`].
     was_slow: AtomicBool,
-    /// Timed out waiting on a previous frame; skip repeating per-frame waits
-    /// for slow non-screen pipelines while a worker finishes compiling them.
-    waited_out: AtomicBool,
+    /// How long draws have waited for this pipeline so far, counted once over
+    /// threads that wait for it together (`VICTORY_PIPELINE_WAIT_ONCE`).
+    waits: Mutex<Waited>,
     made: OnceLock<Option<HostPipeline>>,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
@@ -198,7 +198,7 @@ impl Pending {
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
-            waited_out: AtomicBool::new(false),
+            waits: Mutex::new(Waited::new()),
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
@@ -331,75 +331,285 @@ pub(crate) fn early(p: &Arc<Pending>) {
     }
 }
 
-/// Whether the frame's budget is one for all threads together: a thread
-/// that waits takes what is left of it and gives back what it did not
-/// use. Counted only when a wait had ended, the budget was one per thread:
-/// each of the title's five recording threads began its first wait of a
-/// frame with nothing counted yet and waited the whole half second, 2.5 s
-/// of waiting in every frame in which pipelines were being made (runs
-/// 34-49: "2504 ms waiting for pipelines" in each such frame).
-/// On by default; `VICTORY_PIPELINE_WAIT_SHARED=0` counts as before.
+/// Whether the frame's budget is shared across recording threads (`VICTORY_PIPELINE_WAIT_SHARED=0`
+/// counts per thread). How they share it is controlled by [`deadline_on`].
 fn shared_budget() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_SHARED").is_none_or(|v| v != "0"))
 }
 
-/// Whether a slow non-screen pipeline that timed out waiting once stops
-/// repeating per-frame waits on subsequent frames while its worker finishes
-/// (`VICTORY_PIPELINE_WAIT_ONCE=0`: wait on every frame, as before).
+/// Whether the shared frame budget counts overlapping waits once in wall-clock time ([`Waited`])
+/// instead of letting the first thread reserve the entire remainder and starve sibling threads
+/// (fixing cold-start missing character heads/bodies). On by default; `VICTORY_PIPELINE_WAIT_DEADLINE=0`
+/// restores reservation mode.
+fn deadline_on() -> bool {
+    crate::toggled!("VICTORY_PIPELINE_WAIT_DEADLINE")
+}
+
+/// Whether each pipeline has its own wall-clock wait budget across the run
+/// (`VICTORY_PIPELINE_WAIT_ONCE=0`: wait every frame).
 fn wait_once() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_ONCE").is_none_or(|v| v != "0"))
 }
 
-/// Waits for `p` while frame `frame` has budget left.
-fn wait(p: &Pending, frame: u64) {
-    let screen = p.screen && screens_first();
-    if !screen && wait_once() && p.waited_out.load(Ordering::Relaxed) {
-        return;
-    }
-    let budget = if screen { screen_budget() } else { wait_budget() };
-    wait_with_budget(p, frame, screen, budget);
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Sharing {
+    Deadline,
+    Reserved,
+    PerThread,
 }
 
-fn wait_with_budget(p: &Pending, frame: u64, screen: bool, budget: Duration) {
+fn sharing_from(shared: bool, deadline: bool) -> Sharing {
+    match (shared, deadline) {
+        (false, _) => Sharing::PerThread,
+        (true, true) => Sharing::Deadline,
+        (true, false) => Sharing::Reserved,
+    }
+}
+
+/// Wall-clock union of overlapping waits, guarded against out-of-order timestamps.
+struct Waited {
+    spent: Duration,
+    waiting: u32,
+    since: Option<Instant>,
+    last: Option<Instant>,
+}
+
+impl Waited {
+    const fn new() -> Self {
+        Self {
+            spent: Duration::ZERO,
+            waiting: 0,
+            since: None,
+            last: None,
+        }
+    }
+
+    fn at(&self, now: Instant) -> Duration {
+        self.spent
+            + self
+                .since
+                .map_or(Duration::ZERO, |since| now.saturating_duration_since(since))
+    }
+
+    fn seen(&mut self, now: Instant) -> Instant {
+        let now = self.last.map_or(now, |last| last.max(now));
+        self.last = Some(now);
+        now
+    }
+
+    fn begin(&mut self, now: Instant) {
+        let now = self.seen(now);
+        if self.waiting == 0 {
+            self.since = Some(now);
+        }
+        self.waiting += 1;
+    }
+
+    fn end(&mut self, now: Instant) {
+        debug_assert!(self.waiting > 0, "a wait ended that had not begun");
+        let now = self.seen(now);
+        self.waiting = self.waiting.saturating_sub(1);
+        if self.waiting == 0
+            && let Some(since) = self.since.take()
+        {
+            self.spent += now.saturating_duration_since(since);
+        }
+    }
+}
+
+struct FrameWait {
+    frame: u64,
+    spent: Duration,
+    waited: Waited,
+}
+
+impl FrameWait {
+    const fn new(frame: u64) -> Self {
+        Self {
+            frame,
+            spent: Duration::ZERO,
+            waited: Waited::new(),
+        }
+    }
+
+    fn take(
+        &mut self,
+        frame: u64,
+        now: Instant,
+        budget: Duration,
+        own: Duration,
+        sharing: Sharing,
+    ) -> (Duration, u64) {
+        if frame > self.frame {
+            *self = Self::new(frame);
+        }
+        let left = match sharing {
+            Sharing::Deadline => budget.saturating_sub(self.waited.at(now)),
+            _ if frame < self.frame => return (Duration::ZERO, frame),
+            _ => budget.saturating_sub(self.spent),
+        }
+        .min(own);
+        match sharing {
+            Sharing::Deadline if !left.is_zero() => self.waited.begin(now),
+            Sharing::Reserved => self.spent += left,
+            _ => {}
+        }
+        (left, self.frame)
+    }
+
+    fn give_back(
+        &mut self,
+        joined: u64,
+        now: Instant,
+        left: Duration,
+        waited: Duration,
+        sharing: Sharing,
+    ) {
+        if self.frame != joined {
+            return;
+        }
+        match sharing {
+            Sharing::Deadline => self.waited.end(now),
+            Sharing::Reserved => {
+                self.spent = self.spent.saturating_sub(left.saturating_sub(waited));
+            }
+            Sharing::PerThread => self.spent += waited,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Class {
+    World = 0,
+    Screen = 1,
+}
+
+fn class_of(p: &Pending, screens_first: bool) -> Class {
+    if p.screen && screens_first {
+        Class::Screen
+    } else {
+        Class::World
+    }
+}
+
+trait Waiting {
+    fn now(&self) -> Instant;
+    fn until_made(&self, left: Duration) -> Duration;
+}
+
+struct Real<'a> {
+    p: &'a Pending,
+}
+
+impl Waiting for Real<'_> {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn until_made(&self, left: Duration) -> Duration {
+        let started = Instant::now();
+        let (lock, done) = &DONE;
+        let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while self.p.made.get().is_none() {
+            let rest = left.saturating_sub(started.elapsed());
+            if rest.is_zero() {
+                break;
+            }
+            held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        drop(held);
+        started.elapsed()
+    }
+}
+
+fn billed(p: &Pending, now: Instant) -> Duration {
+    p.waits.lock().unwrap_or_else(|e| e.into_inner()).at(now)
+}
+
+/// Waits for `p` while frame `frame` has budget left.
+fn wait(p: &Pending, frame: u64) {
+    static WAITS: [Mutex<FrameWait>; 2] = [const { Mutex::new(FrameWait::new(0)) }; 2];
+    static TOLD: AtomicBool = AtomicBool::new(false);
+    let class = class_of(p, screens_first());
+    let budget = match class {
+        Class::Screen => screen_budget(),
+        Class::World => wait_budget(),
+    };
+    let sharing = sharing_from(shared_budget(), deadline_on());
+    if !TOLD.load(Ordering::Relaxed) && !TOLD.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            ?sharing,
+            ms = wait_budget().as_millis() as u64,
+            screen_ms = screen_budget().as_millis() as u64,
+            once = wait_once(),
+            "host pipeline wait sharing policy (VICTORY_PIPELINE_WAIT_DEADLINE)"
+        );
+    }
+    wait_with(
+        p,
+        frame,
+        &WAITS[class as usize],
+        budget,
+        sharing,
+        class == Class::Screen,
+        &Real { p },
+    );
+}
+
+fn wait_with(
+    p: &Pending,
+    frame: u64,
+    waits: &Mutex<FrameWait>,
+    budget: Duration,
+    sharing: Sharing,
+    screen: bool,
+    how: &impl Waiting,
+) {
     if budget.is_zero() {
         return;
     }
-    // The frame the budget belongs to, and what was waited of it (or is
-    // taken by a thread waiting now); of the passes over the screen too.
-    static SPENT: [Mutex<(u64, Duration)>; 2] = [const { Mutex::new((u64::MAX, Duration::ZERO)) }; 2];
-    let spent_of = &SPENT[usize::from(screen)];
-    let shared = shared_budget();
-    let left = {
-        let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
-        if spent.0 != frame {
-            *spent = (frame, Duration::ZERO);
-        }
-        let left = budget.saturating_sub(spent.1);
-        if shared {
-            spent.1 += left;
-        }
-        left
+    let once = !screen && wait_once();
+    let own = if once {
+        budget.saturating_sub(billed(p, how.now()))
+    } else {
+        Duration::MAX
+    };
+    if own.is_zero() {
+        return;
+    }
+    // Time each begin/end under its counter lock so timestamps are monotonic.
+    let (left, joined) = {
+        let mut frame_waits = waits.lock().unwrap_or_else(|e| e.into_inner());
+        frame_waits.take(frame, how.now(), budget, own, sharing)
     };
     if left.is_zero() {
         return;
     }
-    let started = Instant::now();
-    let (lock, done) = &DONE;
-    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while p.made.get().is_none() {
-        let rest = left.saturating_sub(started.elapsed());
-        if rest.is_zero() {
-            break;
-        }
-        held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
+    if once {
+        let mut charged = p.waits.lock().unwrap_or_else(|e| e.into_inner());
+        charged.begin(how.now());
     }
-    drop(held);
-    if !screen && p.made.get().is_none() {
-        p.waited_out.store(true, Ordering::Relaxed);
+    let took = how.until_made(left);
+    let waited = took.min(left);
+    let past = once && {
+        let mut charged = p.waits.lock().unwrap_or_else(|e| e.into_inner());
+        let before = charged.spent;
+        charged.end(how.now());
+        before < budget && charged.spent >= budget
+    };
+    {
+        let mut frame_waits = waits.lock().unwrap_or_else(|e| e.into_inner());
+        frame_waits.give_back(joined, how.now(), left, waited, sharing);
     }
-    let waited = started.elapsed().min(left);
+    if past && p.made.get().is_none() {
+        tracing::info!(
+            shaders = ?p.shaders,
+            ms = budget.as_millis() as u64,
+            "a pipeline not made within its wait: its draws are dropped until it is (VICTORY_PIPELINE_WAIT_ONCE=0: waited for every frame)"
+        );
+    }
     if screen && waited > Duration::from_millis(500) {
         tracing::info!(
             ms = waited.as_millis() as u64,
@@ -408,22 +618,8 @@ fn wait_with_budget(p: &Pending, frame: u64, screen: bool, budget: Duration) {
             "a pass over the screen was waited for (VICTORY_SCREEN_WAIT_MS=0: dropped past half a second a frame)"
         );
     }
-    {
-        let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
-        // A frame that began meanwhile has its own budget.
-        if spent.0 == frame {
-            if shared {
-                spent.1 = spent.1.saturating_sub(left - waited);
-            } else {
-                spent.1 += waited;
-            }
-        }
-    }
     #[cfg(feature = "diagnostics")]
-    crate::copystat::add(
-        crate::copystat::C::PipelineWaitUs,
-        started.elapsed().as_micros() as u64,
-    );
+    crate::copystat::add(crate::copystat::C::PipelineWaitUs, took.as_micros() as u64);
 }
 
 const NOT_QUEUED: u8 = 0;
@@ -448,6 +644,13 @@ fn slow_limit() -> usize {
             (worker_count(None, std::thread::available_parallelism().map_or(2, |n| n.get())) / 4).max(1)
         }
     })
+}
+
+/// `VICTORY_SCREEN_EARLY=0` disables (ported from Darner PR #193): screen passes
+/// enter the screen queue at creation rather than waiting behind slow-list builds.
+fn screen_early() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SCREEN_EARLY").is_none_or(|v| v != "0"))
 }
 
 struct Queue {
@@ -485,7 +688,10 @@ impl Queue {
             return None;
         }
         p.queue_state.store(priority, Ordering::Relaxed);
-        if priority == REQUESTED && p.screen && screens_first() {
+        // Ported from Darner PR #193 (`VICTORY_SCREEN_EARLY`, on by default):
+        // screen passes queue directly onto the screen list at creation instead
+        // of waiting behind thousands of early/slow background shader compiles.
+        if (priority == REQUESTED || screen_early()) && p.screen && screens_first() {
             self.screen.push_back(p.clone());
         } else if priority == REQUESTED {
             self.requested.push_back(p.clone());
@@ -502,7 +708,8 @@ impl Queue {
         let unclaimed = |list: &mut VecDeque<Arc<Pending>>| {
             std::iter::from_fn(|| list.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == EARLY)
         };
-        let mut p = self.screen.pop_front();
+        let mut p = std::iter::from_fn(|| self.screen.pop_front())
+            .find(|p| p.queue_state.load(Ordering::Relaxed) < MAKING);
         if p.is_none() && !screens_only {
             p = self.requested.pop_front().or_else(|| unclaimed(&mut self.early));
             if p.is_none() && self.slow_now < slow_limit {
@@ -773,14 +980,49 @@ mod tests {
         let p = Pending::new(Vec::new(), None);
         p.queue_state.store(MAKING, Ordering::Relaxed);
         let p = Arc::new(p);
-        wait_with_budget(&p, 1000, false, Duration::from_millis(10));
-        assert!(p.waited_out.load(Ordering::Relaxed));
+        let waits = Mutex::new(FrameWait::new(0));
+        wait_with(
+            &p,
+            1000,
+            &waits,
+            Duration::from_millis(10),
+            Sharing::Deadline,
+            false,
+            &Real { p: &p },
+        );
+        assert!(billed(&p, Instant::now()) >= Duration::from_millis(10));
         let started = Instant::now();
-        wait(&p, 1001);
+        wait_with(
+            &p,
+            1001,
+            &waits,
+            Duration::from_millis(10),
+            Sharing::Deadline,
+            false,
+            &Real { p: &p },
+        );
         assert!(
             started.elapsed() < Duration::from_millis(50),
             "repeated wait stalled for {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn threads_of_a_frame_share_deadline_and_monotonic_timestamps() {
+        let ms = Duration::from_millis;
+        let (budget, t0) = (ms(500), Instant::now());
+        let at = |n| t0 + ms(n);
+        let mut fw = FrameWait::new(0);
+        assert_eq!(fw.take(42, at(0), budget, budget, Sharing::Deadline), (budget, 42));
+        assert_eq!(fw.take(42, at(100), budget, budget, Sharing::Deadline), (ms(400), 42));
+        assert_eq!(fw.take(41, at(150), budget, budget, Sharing::Deadline), (ms(350), 42));
+        // Out-of-order end timestamps never roll back counted wall-clock time.
+        let mut w = Waited::new();
+        w.begin(at(0));
+        w.begin(at(10));
+        w.end(at(85));
+        w.end(at(20));
+        assert_eq!((w.at(at(86)), w.waiting), (ms(85), 0));
     }
 }

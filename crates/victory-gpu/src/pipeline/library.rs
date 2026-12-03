@@ -298,10 +298,19 @@ pub(crate) fn label(text: String) {
     LABEL.with(|l| *l.borrow_mut() = text);
 }
 
+/// Active driver pipeline-library calls (`crate::ramtrim` never trims while > 0).
+static IN_CALL: AtomicU64 = AtomicU64::new(0);
+
+/// Whether any thread is inside a D3D12 pipeline library / PSO creation call.
+pub(crate) fn in_call() -> bool {
+    IN_CALL.load(Ordering::Relaxed) > 0
+}
+
 /// A library call of this thread, listed in [`CALLS`] until dropped.
 struct Call(u32, u64);
 
 fn call(what: &'static str, name: &str) -> Call {
+    IN_CALL.fetch_add(1, Ordering::Relaxed);
     let (thread, since) = (crate::host::thread_id(), crate::host::now_us());
     let label = LABEL.with(|l| l.borrow().clone());
     CALLS
@@ -313,6 +322,7 @@ fn call(what: &'static str, name: &str) -> Call {
 
 impl Drop for Call {
     fn drop(&mut self) {
+        IN_CALL.fetch_sub(1, Ordering::Relaxed);
         CALLS
             .lock()
             .unwrap_or_else(|e| e.into_inner())

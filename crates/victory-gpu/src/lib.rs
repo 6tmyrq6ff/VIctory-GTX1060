@@ -19,6 +19,10 @@
 mod ahead;
 #[cfg(windows)]
 mod ambient;
+#[cfg(windows)]
+mod askcost;
+#[cfg(windows)]
+mod bake;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 #[cfg(windows)]
@@ -26,6 +30,13 @@ mod compose;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
+
+/// mimalloc instead of the Windows heap: our threads make and free many
+/// small blocks a frame (lists, steps, tables). Diagnostics builds count
+/// every block over it (`copystat`'s `Counting`). Ported from Darner.
+#[cfg(not(all(windows, feature = "diagnostics")))]
+#[global_allocator]
+static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
 #[cfg(windows)]
@@ -38,9 +49,13 @@ pub mod dxgi;
 #[cfg(windows)]
 pub mod external;
 pub mod fence;
+#[cfg(windows)]
+mod fileback;
 pub mod frame;
 #[cfg(windows)]
 pub(crate) mod fsr_fg;
+#[cfg(windows)]
+pub(crate) mod helixsr_fg;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
 #[cfg(windows)]
@@ -69,6 +84,8 @@ mod popwatch;
 mod primitive;
 pub mod query;
 pub mod queue;
+#[cfg(windows)]
+mod ramtrim;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub mod replay;
 #[cfg(windows)]
@@ -76,6 +93,8 @@ mod residency;
 mod rootsig;
 pub mod resource;
 pub mod root;
+#[cfg(windows)]
+mod root_args;
 #[cfg(windows)]
 mod safecopy;
 #[cfg(windows)]
@@ -133,10 +152,14 @@ pub fn frames_begun() -> u64 {
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]
-pub use shadow::title_memory_write_combined;
+pub use shadow::{
+    title_memory_gpu_read_only, title_memory_gpu_writable, title_memory_is_write_combined,
+    use_cpu_mirror_dir,
+    title_memory_write_combined,
+};
 #[cfg(windows)]
 pub use watch::{
     kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,
-    title_memory_remapping, title_memory_splitting, title_memory_unmapping, title_memory_written,
-    writing as kernel_will_write,
+    title_memory_remapping, title_memory_remapping_of, title_memory_splitting, title_memory_unmapping,
+    title_memory_written, writing as kernel_will_write,
 };

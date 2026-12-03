@@ -153,11 +153,20 @@ pub(crate) struct Translated {
     /// Whether the shader's code can store to buffer memory ([`stores`]);
     /// true when its code is not known.
     pub(crate) stores: bool,
+    /// Whether it can store anywhere a later command may read, textures
+    /// included ([`writes`]).
+    pub(crate) writes: bool,
     /// Whether it can store through raw addresses ([`stores_by_address`]).
     pub(crate) stores_by_address: bool,
+    /// Whether it can store to buffer memory otherwise than through a buffer view
+    /// ([`stores_past_views`]; `VICTORY_INDIRECT_BATCH=4`).
+    pub(crate) stores_past_views: bool,
     /// Whether it stores through a view it picks from the heap by an index,
     /// once asked (`crate::picked`).
     pub(crate) picks: std::sync::atomic::AtomicU8,
+    /// Whether all it stores to buffers goes through views bound to it, once asked
+    /// ([`stores_bound`]).
+    pub(crate) bound: std::sync::atomic::AtomicU8,
 }
 
 #[cfg(windows)]
@@ -227,11 +236,13 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
     };
     let host = crate::shader_cache::host_shader(container)?;
     let stores = programs.is_empty() || programs.iter().any(stores);
+    let writes = stores || programs.iter().any(writes);
     let threads = programs.iter().find_map(|p| match &p.io {
         victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),
         _ => None,
     });
     let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
+    let stores_past_views = programs.is_empty() || programs.iter().any(stores_past_views);
     let used = programs
         .into_iter()
         .find(|p| {
@@ -249,8 +260,11 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         used,
         tables,
         stores,
+        writes,
         stores_by_address,
+        stores_past_views,
         picks: Default::default(),
+        bound: Default::default(),
     })
 }
 
@@ -415,6 +429,21 @@ fn stores(program: &victory_shader::NativeProgram) -> bool {
     })
 }
 
+/// Whether a console program can store to a texture (an image store or
+/// atomic), or code that does not decode: with [`stores`], whether a later
+/// command may read what it wrote.
+#[cfg(windows)]
+fn writes(program: &victory_shader::NativeProgram) -> bool {
+    use victory_shader::gfx10::{Encoding, decode};
+    let Ok(code) = decode(&program.code) else {
+        return true;
+    };
+    code.iter().any(|i| {
+        i.encoding == Encoding::Mimg
+            && i.name().is_none_or(|n| n.contains("store") || n.contains("atomic"))
+    })
+}
+
 /// Whether a console program can store to memory through raw addresses
 /// (`crate::memory`): a flat or global store or atomic, or code that does
 /// not decode. The programs that only walk ray-tracing structures do not,
@@ -430,6 +459,167 @@ fn stores_by_address(program: &victory_shader::NativeProgram) -> bool {
             && i.name()
                 .is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch"))
     })
+}
+
+/// Whether a console program can store to buffer memory otherwise than through
+/// a buffer view (`VICTORY_INDIRECT_BATCH=4`).
+#[cfg(windows)]
+fn stores_past_views(program: &victory_shader::NativeProgram) -> bool {
+    use victory_shader::gfx10::{Encoding, decode};
+    let Ok(code) = decode(&program.code) else {
+        return true;
+    };
+    code.iter().any(|i| {
+        let name = i.name();
+        match i.encoding {
+            Encoding::Mubuf | Encoding::Mtbuf => name.is_none(),
+            Encoding::Smem | Encoding::Flat | Encoding::Global => {
+                name.is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch"))
+            }
+            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
+            _ => false,
+        }
+    })
+}
+
+/// Whether everything `program` can store to buffers goes through views declared
+/// at every bind (`Shadow::gpu_writes`; `VICTORY_INDIRECT_BATCH=4`).
+#[cfg(windows)]
+fn stores_in_bound_views(program: &victory_shader::NativeProgram) -> bool {
+    use victory_shader::gfx10::Fields;
+    use victory_shader::native::{ResourceType, RootType};
+    use victory_shader::resource::{Role, Source};
+    if !stores(program) {
+        return true;
+    }
+    if stores_past_views(program) || victory_shader::spill::is_spilled(program) {
+        return false;
+    }
+    let Ok(p) = victory_shader::spill::build(program) else {
+        return false;
+    };
+    let plain = victory_shader::resource::track(&p, &program.layout, program.stage, None);
+    let res = plain.or_else(|_| {
+        let st = victory_shader::structure::structure(&p);
+        victory_shader::resource::track(&p, &program.layout, program.stage, st.as_ref().ok())
+    });
+    let Ok(res) = res else {
+        return false;
+    };
+    let declared = |leaf: &Source| match leaf {
+        Source::Loaded { load, first } => {
+            let Some((_, a)) = res.scalar.iter().find(|(site, _)| site == load) else {
+                return false;
+            };
+            let Some(rp) = program.layout.get(a.param) else {
+                return false;
+            };
+            if rp.root != RootType::Table || a.dynamic.is_some() {
+                return false;
+            }
+            let descriptor = (a.offset / 4 + u32::from(*first)) / 8;
+            program
+                .used
+                .iter()
+                .find(|u| {
+                    u.root == RootType::Table
+                        && u.user_data == rp.user_data
+                        && u.table_offset_dwords / 8 == descriptor
+                })
+                .is_some_and(|u| u.kind == ResourceType::Uav)
+        }
+        Source::Built { address, .. } => program.layout.get(address.param).is_some_and(|rp| {
+            rp.root == RootType::Descriptor
+                && program
+                    .used
+                    .iter()
+                    .find(|u| u.root == RootType::Descriptor && u.user_data == rp.user_data)
+                    .is_some_and(|u| u.kind == ResourceType::Uav)
+        }),
+        _ => false,
+    };
+    p.blocks.iter().enumerate().all(|(b, block)| {
+        block.insts.iter().enumerate().all(|(i, inst)| {
+            let name = inst.name();
+            let stores = matches!(inst.fields, Fields::Buffer { .. })
+                && (name.contains("store") || name.contains("atomic"));
+            let mut found = res
+                .descriptors
+                .iter()
+                .filter(|d| d.site == (b, i) && d.role == Role::Resource)
+                .peekable();
+            !stores || found.peek().is_some() && found.all(|d| d.source.leaves().into_iter().all(declared))
+        })
+    })
+}
+
+#[cfg(windows)]
+fn bound_programs(all: &[victory_shader::NativeProgram]) -> bool {
+    use victory_shader::HwStage;
+    let first = all
+        .iter()
+        .position(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs));
+    !all.is_empty()
+        && all
+            .iter()
+            .enumerate()
+            .all(|(i, p)| !stores(p) || (Some(i) == first && stores_in_bound_views(p)))
+}
+
+#[cfg(windows)]
+const BOUND_UNKNOWN: u8 = 0;
+#[cfg(windows)]
+const BOUND_ASKED: u8 = 1;
+#[cfg(windows)]
+const BOUND_YES: u8 = 2;
+#[cfg(windows)]
+const BOUND_NO: u8 = 3;
+
+/// Whether all buffer stores of `shader` go through views bound to it;
+/// analysed off-thread on first query (`false` until ready).
+#[cfg(windows)]
+pub(crate) fn stores_bound(shader: &Arc<Shader>, t: &Translated) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    match t.bound.load(Relaxed) {
+        BOUND_YES => true,
+        BOUND_UNKNOWN => {
+            if t.bound
+                .compare_exchange(BOUND_UNKNOWN, BOUND_ASKED, Relaxed, Relaxed)
+                .is_ok()
+            {
+                ask_bound(shader.clone());
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+#[cfg(windows)]
+fn ask_bound(shader: Arc<Shader>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    use std::sync::mpsc::{Sender, channel};
+    static ASKS: OnceLock<Mutex<Sender<Arc<Shader>>>> = OnceLock::new();
+    let asks = ASKS.get_or_init(|| {
+        let (send, asks) = channel::<Arc<Shader>>();
+        let _ = std::thread::Builder::new()
+            .name("victory-bound".into())
+            .spawn(move || {
+                use windows_sys::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                };
+                // SAFETY: plain call on this thread.
+                unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+                for shader in asks {
+                    let yes = shader.programs().is_some_and(|all| bound_programs(&all));
+                    if let Some(t) = shader.translated() {
+                        t.bound.store(if yes { BOUND_YES } else { BOUND_NO }, Relaxed);
+                    }
+                }
+            });
+        Mutex::new(send)
+    });
+    let _ = asks.lock().unwrap_or_else(|e| e.into_inner()).send(shader);
 }
 
 #[repr(C)]
@@ -489,6 +679,20 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
 #[cfg(windows)]
 pub(crate) fn making() -> u64 {
     make::waiting()
+}
+
+/// Total host pipelines created or loaded from the library so far
+/// (`crate::ramtrim` pipeline quiet gate).
+#[cfg(windows)]
+pub(crate) fn made_so_far() -> u64 {
+    library::MADE.load(std::sync::atomic::Ordering::Relaxed)
+        + library::LOADED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether the display driver is currently compiling or loading pipelines.
+#[cfg(windows)]
+pub(crate) fn driver_busy() -> bool {
+    making() > 0 || library::in_call()
 }
 
 /// Draws and dispatches dropped since the last [`take_drops`], by reason

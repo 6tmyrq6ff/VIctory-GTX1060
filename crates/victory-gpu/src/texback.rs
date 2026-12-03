@@ -269,6 +269,12 @@ fn stale() {
 fn write(landing: &Landing) {
     use crate::land::{count, spent, stat};
     static COPIED: AtomicU64 = AtomicU64::new(0);
+    thread_local! {
+        /// Reusable tiling buffer, kept across landings up to `KEPT` bytes to
+        /// avoid per-readback multi-MB allocations and page faults.
+        static TILED: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    const KEPT: usize = 32 << 20;
     let asked = std::time::Instant::now();
     let _mapping = crate::watch::title_memory_reading();
     let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
@@ -279,24 +285,39 @@ fn write(landing: &Landing) {
     }
     let (at, end) = (landing.ticket.at, landing.ticket.end);
     let size = end - at;
-    let mut tiled = vec![0u8; size];
-    // Keep title bytes the subresources do not cover.
-    if !crate::host::read_into(at as *const u8, &mut tiled) {
+    let ok = TILED.with_borrow_mut(|kept| {
+        if kept.len() < size {
+            kept.resize(size, 0);
+        }
+        let tiled = &mut kept[..size];
+        // Keep title bytes the subresources do not cover.
+        let mut ok = crate::host::read_into(at as *const u8, tiled);
+        if ok {
+            for (i, (footprint, &rows)) in landing.footprints.iter().zip(&landing.rows).enumerate() {
+                let (mip, slice) = (i as u32 % landing.mips, i as u32 / landing.mips);
+                let f = footprint.Footprint;
+                let pitch = f.RowPitch as usize;
+                let from = footprint.Offset as usize;
+                let linear = &landing.data[from..from + pitch * rows as usize * f.Depth as usize];
+                if let Err(e) = landing.layout.tile(tiled, mip, slice, linear, pitch, pitch * rows as usize) {
+                    static ONCE: std::sync::Once = std::sync::Once::new();
+                    ONCE.call_once(|| tracing::warn!(?e, mip, slice, "a texture copied back could not be tiled"));
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
+        }
+        if kept.capacity() > KEPT {
+            *kept = Vec::new();
+        }
+        ok
+    });
+    if !ok {
         return;
     }
-    for (i, (footprint, &rows)) in landing.footprints.iter().zip(&landing.rows).enumerate() {
-        let (mip, slice) = (i as u32 % landing.mips, i as u32 / landing.mips);
-        let f = footprint.Footprint;
-        let pitch = f.RowPitch as usize;
-        let from = footprint.Offset as usize;
-        let linear = &landing.data[from..from + pitch * rows as usize * f.Depth as usize];
-        if let Err(e) = landing.layout.tile(&mut tiled, mip, slice, linear, pitch, pitch * rows as usize) {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(?e, mip, slice, "a texture copied back could not be tiled"));
-            return;
-        }
-    }
-    crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
     spent(stat::TB_WORK, working);
     count(stat::TB_WRITTEN, 1);
     let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;

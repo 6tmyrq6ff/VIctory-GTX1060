@@ -116,6 +116,7 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
                 return S_OK;
             }
             let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+            let mut forced_once = false;
             loop {
                 let current = fence.value.load(Ordering::Acquire);
                 if current >= value {
@@ -135,7 +136,14 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
                         ms.max(1),
                     );
                 }
-                crate::queue::release_held(false);
+                if !forced_once && fence.value.load(Ordering::Acquire) < value {
+                    forced_once = true;
+                    // Darner PR #148: unblock an async submission line held
+                    // behind an unmet wait when the waiting thread cannot present.
+                    crate::queue::force_held();
+                } else {
+                    crate::queue::release_held(false);
+                }
             }
             if fence.value.load(Ordering::Acquire) >= value {
                 return S_OK;

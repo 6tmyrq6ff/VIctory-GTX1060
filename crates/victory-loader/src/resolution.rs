@@ -69,22 +69,40 @@ pub fn asked_render_scale() -> Option<f32> {
     let spec = std::env::var("VICTORY_RENDER_SCALE").ok()?;
     let scale = parse_render_scale(&spec);
     if scale.is_none() {
-        eprintln!("VIctory: VICTORY_RENDER_SCALE={spec}: expected 0.5 to 1.0");
+        eprintln!("VIctory: VICTORY_RENDER_SCALE={spec}: expected 0.5 to 1.0 or native/quality/balanced/performance");
     }
     scale
 }
 
+/// AMD FSR Balanced scale (`53/90 ≈ 0.5888889`, 1.70x): yields even `1130x636`
+/// render targets for `1920x1080` output (~22% fewer shaded pixels than 720p Quality).
+pub const FFX_BALANCED_SCALE: f32 = 53.0 / 90.0;
+
 pub fn parse_render_scale(spec: &str) -> Option<f32> {
-    spec.trim().parse::<f32>().ok().filter(|s| (0.5..=1.0).contains(s))
+    let trimmed = spec.trim();
+    if trimmed.eq_ignore_ascii_case("native") {
+        return Some(1.0);
+    }
+    if trimmed.eq_ignore_ascii_case("quality") {
+        return Some(2.0 / 3.0);
+    }
+    if trimmed.eq_ignore_ascii_case("balanced") {
+        return Some(FFX_BALANCED_SCALE);
+    }
+    if trimmed.eq_ignore_ascii_case("performance") {
+        return Some(0.5);
+    }
+    trimmed.parse::<f32>().ok().filter(|s| (0.5..=1.0).contains(s))
 }
 
-/// `VICTORY_FFX_SCALE=<s>`, 0.5 to 1.0: FidelityFX's render scale (Series
-/// S). Crashed at 0.5 (run res-6); see the module's notes.
+/// `VICTORY_FFX_SCALE=<s>`, 0.5 to 1.0 or `native`/`quality`/`balanced`/`performance`:
+/// FidelityFX's render scale (`balanced` = 1.70x, `1130x636 -> 1920x1080`).
+/// Safe with `victory_hle::modules::fidelityfx`'s non-zero jitter phase guard.
 pub fn asked_ffx_scale() -> Option<f32> {
     let spec = std::env::var("VICTORY_FFX_SCALE").ok()?;
     let scale = parse_render_scale(&spec);
     if scale.is_none() {
-        eprintln!("VIctory: VICTORY_FFX_SCALE={spec}: expected 0.5 to 1.0");
+        eprintln!("VIctory: VICTORY_FFX_SCALE={spec}: expected 0.5 to 1.0 or native/quality/balanced/performance");
     }
     scale
 }
@@ -97,6 +115,41 @@ pub fn asked_upscaler() -> Option<u32> {
         eprintln!("VIctory: VICTORY_UPSCALER={spec}: expected 6 (the title's own) or 7 (FidelityFX)");
     }
     kind
+}
+
+/// `VICTORY_FFX_MAX_SCALED=1`: makes FidelityFX's maximum render size (`0x28ef6f0`,
+/// vtable slot 11) match its scaled render size (`0x28ef680`, vtable slot 10) and
+/// pins the DRS ceiling (`0x28f1e87`) so Series S truly renders at 1280x720 -> 1920x1080
+/// instead of ramping dynamic resolution back up to 1920x1080. Opt-in (leave off
+/// on Series X where mandy observed a black world below 1.0 with slot 11 patched).
+pub fn asked_ffx_max_scaled() -> bool {
+    std::env::var("VICTORY_FFX_MAX_SCALED").is_ok_and(|v| v.trim() == "1")
+}
+
+/// `.rdata` float constants in 1.0.2.1 usable for `VICTORY_SIM_MAX_STEP_MS`
+/// (`(ms, rva)`), ported from ProjectLeonida/mandy (after El1xr 9372c47f).
+const SIM_MAX_STEPS: [(u32, usize); 4] = [
+    (100, 0x6159dfc),
+    (125, 0x615a6b8),
+    (200, 0x6159f8c),
+    (250, 0x6159ca4),
+];
+
+/// `VICTORY_SIM_MAX_STEP_MS=100|125|200|250`: raises the game timer's per-frame
+/// step ceiling above its stock 66.7 ms (1/15 s) so brief hitches below 15 fps
+/// do not slow down game time or desync audio.
+pub fn asked_sim_max_step_ms() -> Option<(u32, usize)> {
+    let spec = std::env::var("VICTORY_SIM_MAX_STEP_MS").ok()?;
+    let trimmed = spec.trim();
+    if trimmed.is_empty() || trimmed == "0" || trimmed == "67" {
+        return None;
+    }
+    let ms = trimmed.parse::<u32>().ok()?;
+    let found = SIM_MAX_STEPS.iter().copied().find(|&(v, _)| v == ms);
+    if found.is_none() {
+        eprintln!("VIctory: VICTORY_SIM_MAX_STEP_MS={spec}: expected 100, 125, 200, or 250");
+    }
+    found
 }
 
 /// A place to change: its offset in the image and the bytes there
@@ -159,6 +212,40 @@ pub const OWN_SCALE: Site = Site {
     bytes: &[0xc7, 0x81, 0x90, 0x00, 0x00, 0x00, 0xab, 0xaa, 0x2a, 0x3f],
 };
 
+/// Immediately after [`OWN_SCALE`] at `+0x28f1e87`:
+/// `vmaxss xmm0, xmm0, dword ptr [rsi+90h]` stores `max(1.0, min_scale)` on
+/// Series S into `[rsi+94h]` (the DRS ceiling). Changing `vmaxss` (`0x5f`) to
+/// `vmovss` (`0x10`) pins maximum scale = minimum scale so dynamic resolution
+/// does not override the requested scale back up to 1.0 (verified against 1.0.2.1).
+pub const OWN_SCALE_MAX: Site = Site {
+    at: 0x28f1e87,
+    what: "dynamic resolution maximum scale pinned to minimum",
+    bytes: &[0xc5, 0xfa, 0x5f, 0x86, 0x90, 0x00, 0x00, 0x00],
+};
+
+/// FidelityFX's maximum render size method, `+0x28ef6f0` (vtable slot 11 at
+/// `0x6300ba8`), which normally returns full output size (`1.0x`). Tail-jumping
+/// to [`FFX_SCALE`] (`+0x28ef680`, identical 5-arg ABI) caps both `max_render`
+/// and DRS `renderSize` at the configured scale (`1280x720` for 2/3 on 1080p).
+pub const FFX_MAX_SIZE: Site = Site {
+    at: 0x28ef6f0,
+    what: "FidelityFX's maximum render size capped to scaled size",
+    bytes: &[0x8b, 0x44, 0x24, 0x28, 0x44, 0x89, 0x0a, 0x41, 0x89, 0x00, 0xc3],
+};
+
+/// Game timer step ceiling loads (`vmovss xmm3/xmm0, [rip+disp32]` reading
+/// `1/15 s` at `0x6159ec0`), verified against 1.0.2.1 (`+0x2226045`, `+0x2226833`).
+pub const SIM_MAX_STEP_0: Site = Site {
+    at: 0x2226045,
+    what: "game step ceiling (main timer)",
+    bytes: &[0xc5, 0xfa, 0x10, 0x1d, 0x73, 0x3e, 0xf3, 0x03],
+};
+pub const SIM_MAX_STEP_1: Site = Site {
+    at: 0x2226833,
+    what: "game step ceiling (frame timer)",
+    bytes: &[0xc5, 0xfa, 0x10, 0x05, 0x85, 0x36, 0xf3, 0x03],
+};
+
 /// FidelityFX's render size method, +0x28ef680, and its padding: the scale
 /// is 1.0 (+0x5fc6ed8) or, on Series S, 2/3 (+0x615d95c), loaded at +0x28
 /// and +0x32.
@@ -186,6 +273,29 @@ pub const PICKER: Site = Site {
         0x28, 0xc3,
     ],
 };
+
+/// Series S render-target pool size in `.rdata` (+0x6186268): 1277 MiB on
+/// Series S vs 2199 MiB on the other consoles (ProjectLeonida/mandy PR #2900).
+pub const SERIES_S_TARGET_POOL: Site = Site {
+    at: 0x6186268,
+    what: "Series S render-target pool budget",
+    bytes: &[0x00, 0x00, 0xD0, 0x4F, 0x00, 0x00, 0x00, 0x00],
+};
+pub const SERIES_S_TARGET_POOL_LARGE: &[u8] = &[0x00, 0x00, 0x70, 0x89, 0x00, 0x00, 0x00, 0x00];
+
+/// Series S 64 KiB-page transient heap count (+0x1d488ac): `mov eax, 0x1290`
+/// (297 MiB) vs `0x2c60` (710 MiB) on the other consoles (mandy PR #2900).
+pub const SERIES_S_TRANSIENT_HEAP: Site = Site {
+    at: 0x1d488ac,
+    what: "Series S 64 KiB-page heap budget",
+    bytes: &[0xB8, 0x90, 0x12, 0x00, 0x00],
+};
+pub const SERIES_S_TRANSIENT_HEAP_LARGE: &[u8] = &[0xB8, 0x60, 0x2C, 0x00, 0x00];
+
+/// Whether a render scale above Series S' own 2/3 outgrows its stock budgets.
+pub fn needs_series_s_large_budgets(scale: f32) -> bool {
+    scale > 2.0 / 3.0 + 1e-3
+}
 
 /// `rel32` from the end of an instruction at image offset `next` to `to`.
 fn rel(to: usize, next: usize) -> [u8; 4] {
@@ -220,6 +330,30 @@ pub fn output_code(width: u32, height: u32) -> Vec<u8> {
 pub fn own_scale_code(scale: f32) -> Vec<u8> {
     let mut c = OWN_SCALE.bytes[..6].to_vec();
     c.extend(scale.to_le_bytes());
+    c
+}
+
+/// What goes at [`OWN_SCALE_MAX`]: `vmovss xmm0, dword ptr [rsi+90h]`.
+pub fn own_scale_max_code() -> Vec<u8> {
+    let mut c = OWN_SCALE_MAX.bytes.to_vec();
+    c[2] = 0x10;
+    c
+}
+
+/// What goes at [`FFX_MAX_SIZE`]: `jmp FFX_SCALE` (`0x28ef680`), tail-calling
+/// with the exact same 5-argument register/stack ABI, padded with `int3`.
+pub fn ffx_max_size_code() -> Vec<u8> {
+    let mut c = Vec::with_capacity(FFX_MAX_SIZE.bytes.len());
+    c.push(0xe9);
+    c.extend(rel(FFX_SCALE.at, FFX_MAX_SIZE.at + 5));
+    c.resize(FFX_MAX_SIZE.bytes.len(), 0xcc);
+    c
+}
+
+/// What goes at [`SIM_MAX_STEP_0`] or [`SIM_MAX_STEP_1`] for `.rdata` constant `target_rva`.
+pub fn sim_max_step_code(site: &Site, target_rva: usize) -> Vec<u8> {
+    let mut c = site.bytes[..4].to_vec();
+    c.extend(rel(target_rva, site.at + 8));
     c
 }
 
@@ -304,14 +438,36 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
             asked.push((&POOL_CHECK, pool_check_code(), format!("{w}x{h}")));
         }
     }
-    if let Some(s) = asked_render_scale() {
+    let mut grow_series_s = false;
+    let render_scale = asked_render_scale();
+    let ffx_scale = asked_ffx_scale();
+    let ffx_max_scaled = asked_ffx_max_scaled();
+    if let Some(s) = render_scale {
         asked.push((&OWN_SCALE, own_scale_code(s), format!("{s}")));
+        asked.push((&OWN_SCALE_MAX, own_scale_max_code(), format!("{s} max=min")));
+        grow_series_s |= needs_series_s_large_budgets(s);
     }
-    if let Some(s) = asked_ffx_scale() {
+    if let Some(s) = ffx_scale {
         asked.push((&FFX_SCALE, ffx_scale_code(s), format!("{s}")));
+        if ffx_max_scaled && s < 1.0 - 1e-3 {
+            asked.push((&FFX_MAX_SIZE, ffx_max_size_code(), format!("{s} max=scaled")));
+            if render_scale.is_none() {
+                asked.push((&OWN_SCALE, own_scale_code(s), format!("{s}")));
+                asked.push((&OWN_SCALE_MAX, own_scale_max_code(), format!("{s} max=min")));
+            }
+        }
+        grow_series_s |= needs_series_s_large_budgets(s);
+    }
+    if grow_series_s {
+        asked.push((&SERIES_S_TARGET_POOL, SERIES_S_TARGET_POOL_LARGE.to_vec(), "2199 MiB".into()));
+        asked.push((&SERIES_S_TRANSIENT_HEAP, SERIES_S_TRANSIENT_HEAP_LARGE.to_vec(), "710 MiB".into()));
     }
     if let Some(kind) = asked_upscaler() {
         asked.push((&PICKER, picker_code(kind), format!("returns {kind}")));
+    }
+    if let Some((ms, rva)) = asked_sim_max_step_ms() {
+        asked.push((&SIM_MAX_STEP_0, sim_max_step_code(&SIM_MAX_STEP_0, rva), format!("{ms} ms")));
+        asked.push((&SIM_MAX_STEP_1, sim_max_step_code(&SIM_MAX_STEP_1, rva), format!("{ms} ms")));
     }
     for (site, code, value) in asked {
         // SAFETY: the caller's promise.
@@ -339,6 +495,11 @@ mod tests {
         assert_eq!(parse_render_scale("0.67"), Some(0.67));
         assert_eq!(parse_render_scale("0.5"), Some(0.5));
         assert_eq!(parse_render_scale("1"), Some(1.0));
+        assert_eq!(parse_render_scale("native"), Some(1.0));
+        assert_eq!(parse_render_scale("Quality"), Some(2.0 / 3.0));
+        let balanced = parse_render_scale(" balanced ").expect("balanced");
+        assert_eq!(((1920.0_f32 * balanced) as u32, (1080.0_f32 * balanced) as u32), (1130, 636));
+        assert_eq!(parse_render_scale("performance"), Some(0.5));
         assert_eq!(parse_render_scale("0.4"), None);
         assert_eq!(parse_render_scale("1.5"), None);
     }
@@ -403,6 +564,23 @@ mod tests {
         assert!(changed.iter().all(|&i| (0x2c..0x30).contains(&i) || (0x36..0x3a).contains(&i) || (0x64..0x68).contains(&i)));
         assert_eq!(picker_code(7), [0xb8, 7, 0, 0, 0, 0xc3]);
         assert_eq!(pool_check_code(), [0x48, 0x3d, 0xff, 0xff, 0x1f, 0x00, 0xeb, 0x01]);
+        // OWN_SCALE_MAX: vmaxss (0x5f) -> vmovss (0x10).
+        let max_pin = own_scale_max_code();
+        assert_eq!(max_pin, [0xc5, 0xfa, 0x10, 0x86, 0x90, 0x00, 0x00, 0x00]);
+        // FFX_MAX_SIZE: `jmp FFX_SCALE` (0x28ef6f0 + 5 + disp == 0x28ef680).
+        let ffx_max = ffx_max_size_code();
+        assert_eq!(ffx_max.len(), FFX_MAX_SIZE.bytes.len());
+        assert_eq!(ffx_max[0], 0xe9);
+        let disp = i32::from_le_bytes(ffx_max[1..5].try_into().unwrap());
+        assert_eq!((FFX_MAX_SIZE.at as i64 + 5 + i64::from(disp)) as usize, FFX_SCALE.at);
+        // SIM_MAX_STEP: original bytes point to 0x6159ec0 (1/15 s); patched 100 ms points to 0x6159dfc.
+        for site in [&SIM_MAX_STEP_0, &SIM_MAX_STEP_1] {
+            let orig_disp = i32::from_le_bytes(site.bytes[4..8].try_into().unwrap());
+            assert_eq!((site.at as i64 + 8 + i64::from(orig_disp)) as usize, 0x6159ec0);
+            let p100 = sim_max_step_code(site, 0x6159dfc);
+            let new_disp = i32::from_le_bytes(p100[4..8].try_into().unwrap());
+            assert_eq!((site.at as i64 + 8 + i64::from(new_disp)) as usize, 0x6159dfc);
+        }
     }
 
     #[cfg(windows)]

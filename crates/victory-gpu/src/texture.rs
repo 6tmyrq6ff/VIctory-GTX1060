@@ -16,6 +16,7 @@
 //! (every mip and array slice), depth and stencil planes are not.
 
 pub(crate) mod ahead;
+pub(crate) mod hoist;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -30,6 +31,103 @@ macro_rules! once {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| tracing::warn!($($arg)*));
     }};
+}
+
+/// Whether a host copy/resolve has written the title's texture `resource`.
+pub(crate) fn is_host_written(resource: usize) -> bool {
+    HOST_WRITTEN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|set| set.contains(&resource))
+}
+
+/// Records a hoisted bindless texture upload onto an open submission prelude
+/// list, transitioning `upload.copy` cleanly to `COPY_DEST`, copying every
+/// subresource footprint, and leaving it in `SHADER_RESOURCE` (`0xc0`).
+pub(crate) fn record_hoisted(
+    list: &ID3D12GraphicsCommandList,
+    upload: &hoist::HoistedUpload,
+) {
+    use std::sync::atomic::Ordering::Relaxed;
+    const COPY_DEST: u32 = 0x400;
+    const SHADER_RESOURCE: u32 = 0xc0;
+    let first_upload = !upload.staging.uploaded.swap(true, Relaxed);
+    upload.staging.dirty.store(false, Relaxed);
+    let texture = &upload.copy.texture;
+    let mut pre = Vec::with_capacity(2);
+    if crate::pool::on() && first_upload && crate::pool::in_block(texture) {
+        pre.push(D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                    pResourceBefore: std::mem::ManuallyDrop::new(None),
+                    // SAFETY: borrowed pointer kept alive by `HostList::deferred().hoisted_uploads`.
+                    pResourceAfter: unsafe { std::mem::transmute_copy(texture) },
+                }),
+            },
+        });
+    }
+    let real = upload.copy.state.swap(COPY_DEST, Relaxed);
+    if real != COPY_DEST {
+        pre.push(D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    // SAFETY: borrowed pointer kept alive for this submission.
+                    pResource: unsafe { std::mem::transmute_copy(texture) },
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: D3D12_RESOURCE_STATES(real as i32),
+                    StateAfter: D3D12_RESOURCE_STATES(COPY_DEST as i32),
+                }),
+            },
+        });
+    }
+    if !pre.is_empty() {
+        // SAFETY: an open prelude command list and live host texture.
+        unsafe { list.ResourceBarrier(&pre) };
+    }
+    for (i, footprint) in upload.staging.footprints.iter().enumerate() {
+        let to = D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: borrowed pointer; `upload.copy` outlives this submission.
+            pResource: unsafe { std::mem::transmute_copy(texture) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                SubresourceIndex: upload.staging.first - upload.staging.level0 + i as u32,
+            },
+        };
+        let from = D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: borrowed pointer; `upload.staging` outlives this submission.
+            pResource: unsafe { std::mem::transmute_copy(&upload.staging.buffer) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: upload.staging.base + footprint.Offset,
+                    ..*footprint
+                },
+            },
+        };
+        // SAFETY: open prelude list with valid copy locations.
+        unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+    }
+    let post = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                // SAFETY: borrowed pointer kept alive for this submission.
+                pResource: unsafe { std::mem::transmute_copy(texture) },
+                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                StateBefore: D3D12_RESOURCE_STATES(COPY_DEST as i32),
+                StateAfter: D3D12_RESOURCE_STATES(SHADER_RESOURCE as i32),
+            }),
+        },
+    };
+    // SAFETY: open prelude list transitioning the just-uploaded texture to shader-readable state.
+    unsafe { list.ResourceBarrier(&[post]) };
+    upload.copy.state.store(SHADER_RESOURCE, Relaxed);
 }
 
 /// A texture's upload state: the staging buffer laid out as the host
@@ -147,6 +245,9 @@ static STAGING: Mutex<Option<HashMap<usize, Arc<Staging>>>> = Mutex::new(None);
 /// it out for a copy (the same bytes: the texels are as wide), the written
 /// texture's layout first.
 struct Through {
+    /// When a copy through it was last recorded (`crate::host::moment`).
+    used: std::sync::atomic::AtomicU64,
+    bytes: u64,
     buffer: ID3D12Resource,
     parts: Vec<(
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
@@ -165,6 +266,41 @@ unsafe impl Sync for Through {}
 
 /// The copy buffers of [`alias`], by the placed view's texture.
 static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
+
+/// Lets go of the alias-copy VRAM buffers no copy was recorded through for
+/// 10 s (`VICTORY_TRIM_IDLE`, on by default; ported from `ReVIctory` `a64e9586`).
+/// Reclaims up to 250+ MB of VRAM left behind by opening-cutscene render targets.
+pub(crate) fn trim_through() {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !crate::toggled!("VICTORY_TRIM_IDLE") {
+        return;
+    }
+    let gone: Vec<Arc<Through>> = {
+        let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(map) = map.as_mut() else { return };
+        let idle: Vec<usize> = map
+            .iter()
+            .filter(|(_, t)| {
+                Arc::strong_count(t) == 1 && crate::host::long_ago(t.used.load(Relaxed), 10_000, 60)
+            })
+            .map(|(&placed, _)| placed)
+            .collect();
+        idle.iter().filter_map(|placed| map.remove(placed)).collect()
+    };
+    if !gone.is_empty() {
+        let bytes: u64 = gone.iter().map(|t| t.bytes).sum();
+        crate::host::trail(|| {
+            format!(
+                "sweep: {} idle alias-copy VRAM buffers let go ({} MiB, VICTORY_TRIM_IDLE)",
+                gone.len(),
+                bytes >> 20
+            )
+        });
+    }
+    for through in gone {
+        crate::host::retire(through);
+    }
+}
 
 /// Brings `placed`, the texture of a view the title placed in the memory
 /// of `source` in another format (`crate::resource::alias_of`), up to date
@@ -267,6 +403,8 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 );
                 let [of_written, of_read] = rows;
                 let through = Arc::new(Through {
+                    used: std::sync::atomic::AtomicU64::new(0),
+                    bytes: bytes[0],
                     buffer,
                     parts: of_written.into_iter().zip(of_read).collect(),
                 });
@@ -275,6 +413,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             }
         }
     };
+    through.used.store(crate::host::moment(), std::sync::atomic::Ordering::Relaxed);
     let first = list.first_use(placed as usize);
     // The source's first use in the list records nothing (its prelude
     // brings it to the state); a use in another way since the last copy
@@ -699,11 +838,75 @@ fn once() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_ONCE").is_none_or(|v| v != "0"))
 }
 
-/// A 128-bit digest of `bytes`, to tell a texture's memory changed: four
-/// lanes of folded multiplications over 64 bytes at a time. (Not a
+/// A 128-bit digest of `bytes`, to tell a texture's memory changed. (Not a
 /// cryptographic one, which took 0.27 ms a megabyte, four times the detiling
-/// it was to spare; nobody makes up textures to collide.)
+/// it was to spare; nobody makes up textures to collide.) With AES-NI,
+/// [`digest_aes`]; without, [`digest_folded`]. Digests are only compared within
+/// one run and never persisted, so the two need not produce identical values.
 pub(crate) fn digest(bytes: &[u8]) -> Digest {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("aes") {
+        // SAFETY: the processor has AES-NI (and SSE2, which every x86-64 one has).
+        return unsafe { digest_aes(bytes) };
+    }
+    digest_folded(bytes)
+}
+
+/// [`digest`] of eight 128-bit lanes of AES rounds over 128 bytes at a time:
+/// lane `i` takes the block's `i`-th 16 bytes with `aesenc`. Before the lanes
+/// meet, each goes through two more rounds on its own so changes spread over
+/// all 16 bytes of the lane; length is mixed in at the end. 2.9-5.9x faster
+/// than [`digest_folded`].
+///
+/// # Safety
+/// The processor has AES-NI and SSE2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "aes,sse2")]
+unsafe fn digest_aes(bytes: &[u8]) -> Digest {
+    use std::arch::x86_64::{
+        __m128i, _mm_aesenc_si128, _mm_loadu_si128, _mm_set_epi64x, _mm_storeu_si128, _mm_xor_si128,
+    };
+    // SAFETY: the intrinsics need the features this function enables, and the loads
+    // and the store are of 16 bytes inside the block, the padded block and `out`.
+    unsafe {
+        let key = |i: u64| {
+            let x = (i + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let lo = (x ^ x >> 29).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            let hi = (x ^ x >> 31).wrapping_mul(0x94d0_49bb_1331_11eb);
+            _mm_set_epi64x((hi ^ hi >> 32) as i64, (lo ^ lo >> 32) as i64)
+        };
+        let mut lane: [__m128i; 8] = std::array::from_fn(|i| key(i as u64));
+        let mut absorb = |block: &[u8; 128]| {
+            let at = block.as_ptr().cast::<__m128i>();
+            for (i, one) in lane.iter_mut().enumerate() {
+                *one = _mm_aesenc_si128(*one, _mm_loadu_si128(at.add(i)));
+            }
+        };
+        let mut blocks = bytes.chunks_exact(128);
+        for block in &mut blocks {
+            absorb(block.try_into().unwrap_or(&[0; 128]));
+        }
+        let rest = blocks.remainder();
+        let mut last = [0u8; 128];
+        last[..rest.len()].copy_from_slice(rest);
+        absorb(&last);
+        let mut met = _mm_set_epi64x(bytes.len() as i64, !(bytes.len() as i64));
+        for (i, one) in lane.iter().enumerate() {
+            let own = _mm_aesenc_si128(
+                _mm_aesenc_si128(*one, key(8 + i as u64)),
+                key(16 + i as u64),
+            );
+            met = _mm_xor_si128(met, own);
+        }
+        let met = _mm_aesenc_si128(_mm_aesenc_si128(met, key(24)), key(25));
+        let mut out = [0u8; 16];
+        _mm_storeu_si128(out.as_mut_ptr().cast(), met);
+        Digest(u128::from_le_bytes(out))
+    }
+}
+
+/// [`digest`] of four lanes of folded multiplications over 64 bytes at a time.
+fn digest_folded(bytes: &[u8]) -> Digest {
     const K: [u64; 8] = [
         0xa076_1d64_78bd_642f,
         0xe703_7ed1_a0b4_28db,
@@ -859,6 +1062,22 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         };
         staging.expected.store(there, Relaxed);
     }
+    // With thin lists and `VICTORY_THIN_UPLOAD_ORDER` (Darner PR #302):
+    // texture-pass uploads are queued for the next submission's prelude instead
+    // of waiting on this recording thread's own list, preventing out-of-order
+    // submissions from sampling un-uploaded character/world textures.
+    if !baking && hoist::on() && hoist::in_texture_pass() {
+        let grown = staging.first == staging.level0 && copy.grown.swap(false, Relaxed);
+        let on_demand = if staging.on_demand {
+            crate::resource::host_tiled(resource).map(Arc::new)
+        } else {
+            None
+        };
+        let upload = hoist::HoistedUpload::new(staging, copy, resource as usize, on_demand, grown);
+        hoist::push(upload.clone());
+        list.defer_hoisted_upload(upload);
+        return;
+    }
     record_upload(list, resource, texture, &staging, &staging.buffer, staging.base);
     // When the list is submitted, its copy takes what the staging buffer
     // holds by then: noted before the check below, which sets `dirty`
@@ -915,7 +1134,8 @@ fn record_upload(
     const COPY_DEST: u32 = 0x400;
     // A texture cut from a block may lie where another did: what the card
     // holds of that one is done with before the first upload into this one.
-    if crate::pool::on() && !staging.uploaded.load(Relaxed) {
+    // Committed textures never share block memory and skip the barrier (`da9a8083`).
+    if crate::pool::on() && !staging.uploaded.load(Relaxed) && crate::pool::in_block(texture) {
         let aliasing = D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
             Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -992,7 +1212,7 @@ fn fill_plane(
     bytes: usize,
     pitch: usize,
 ) {
-    let _pin = crate::watch::title_memory_reading();
+    let _pin = crate::watch::title_memory_reading_range(at, len);
     // SAFETY: the list owns this full upload allocation until its GPU work completes.
     let out = unsafe { std::slice::from_raw_parts_mut(dst as *mut u8, bytes) };
     let mip = &layout.mips[0];
@@ -1370,9 +1590,11 @@ impl Staging {
             let Some(mapped) = crate::watch::title_memory_reading_now() else {
                 return self.refresh_unlocked(last, size);
             };
-            mapped
+            crate::watch::RangeReading::Whole(mapped)
         } else {
-            waited(2, crate::watch::title_memory_reading)
+            // Only a change of mapping that touches this texture's memory is
+            // waited for (`VICTORY_REMAP_SPANS=0`: every change, as before).
+            waited(2, || crate::watch::title_memory_reading_range(self.memory as usize, size))
         };
         if !committed(self.memory, size) {
             // Partly mapped: a streamed texture with only some mips' pages
@@ -2215,10 +2437,19 @@ mod allocation_costs {
     }
 
     /// The digest tells every length and every changed byte apart, zeros
-    /// among them.
+    /// among them: the one `digest` takes, and each of its two versions.
     #[test]
     fn a_digest_tells_bytes_apart() {
-        use super::digest;
+        tells_bytes_apart(super::digest);
+        tells_bytes_apart(super::digest_folded);
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("aes") {
+            // SAFETY: the processor has AES-NI.
+            tells_bytes_apart(|bytes| unsafe { super::digest_aes(bytes) });
+        }
+    }
+
+    fn tells_bytes_apart(digest: impl Fn(&[u8]) -> super::Digest) {
         let zeros = [0u8; 400];
         let mut seen: Vec<super::Digest> = (0..400).map(|n| digest(&zeros[..n])).collect();
         for at in 0..400 {
@@ -2242,6 +2473,75 @@ mod allocation_costs {
         seen.dedup();
         assert_eq!(seen.len(), n);
         assert_eq!(digest(&text), digest(&text.clone()));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn collisions_among_flips(
+        digest: &dyn Fn(&[u8]) -> super::Digest,
+        base: &[u8],
+        bits: &[usize],
+    ) -> usize {
+        let mut all = vec![digest(base).0];
+        for (k, &a) in bits.iter().enumerate() {
+            let mut once = base.to_vec();
+            once[a / 8] ^= 1 << (a % 8);
+            all.push(digest(&once).0);
+            for &c in &bits[k + 1..] {
+                let mut twice = once.clone();
+                twice[c / 8] ^= 1 << (c % 8);
+                all.push(digest(&twice).0);
+            }
+        }
+        let n = all.len();
+        all.sort_unstable();
+        all.dedup();
+        n - all.len()
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn no_two_changes_cancel_in_the_aes_digest() {
+        if !std::arch::is_x86_feature_detected!("aes") {
+            return;
+        }
+        let mut state = 0x1234_5678_9ABC_DEF1_u64;
+        let mut noise = |n: usize| -> Vec<u8> {
+            (0..n)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    state as u8
+                })
+                .collect()
+        };
+        let mut near: Vec<usize> = (0..520 * 8)
+            .filter(|b| b % 7 == 0)
+            .chain(4096..4160)
+            .collect();
+        near.sort_unstable();
+        near.dedup();
+        let mut spread: Vec<usize> = Vec::new();
+        for block in 0..32 {
+            for place in [0usize, 3, 4, 15, 16, 20, 31, 64, 67, 112, 127] {
+                spread.push((block * 128 + place) * 8 + (block + place) % 8);
+            }
+        }
+        spread.extend((4096 - 70..4096).map(|b| b * 8 + 1));
+        spread.sort_unstable();
+        spread.dedup();
+        let real = |bytes: &[u8]| {
+            // SAFETY: the processor has AES-NI.
+            unsafe { super::digest_aes(bytes) }
+        };
+        for (base, bits) in [
+            (noise(520), &near),
+            (vec![0; 520], &near),
+            (noise(4096), &spread),
+            (vec![0; 4096], &spread),
+        ] {
+            assert_eq!(collisions_among_flips(&real, &base, bits), 0, "{} bytes", base.len());
+        }
     }
 
     /// What a texture met for the first time costs, by step, in

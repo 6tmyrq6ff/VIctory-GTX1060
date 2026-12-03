@@ -19,7 +19,7 @@
 use std::ffi::{CStr, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Foundation::HWND;
@@ -115,10 +115,10 @@ struct Noted {
     camera: Camera,
 }
 
-struct Inputs {
-    depth: (ID3D12Resource, u32),
-    motion: (ID3D12Resource, u32),
-    camera: Camera,
+pub(crate) struct Inputs {
+    pub(crate) depth: (ID3D12Resource, u32),
+    pub(crate) motion: (ID3D12Resource, u32),
+    pub(crate) camera: Camera,
 }
 
 struct Library(*mut c_void);
@@ -338,6 +338,32 @@ static NEXT_UPSCALE_ID: AtomicU64 = AtomicU64::new(1);
 static PENDING: Mutex<Vec<Noted>> = Mutex::new(Vec::new());
 static SUBMITTED: Mutex<Option<Noted>> = Mutex::new(None);
 static PRESENTED_ID: AtomicU64 = AtomicU64::new(0);
+static LAST_SCENE: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+static LAST_OUTPUT: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+
+/// Records the title's latest upscaler render & output dimensions for the Stats Panel.
+pub(crate) fn record_sizes(render: [u32; 2], output: [u32; 2]) {
+    if render[0] > 0 && render[1] > 0 {
+        LAST_SCENE[0].store(render[0], Relaxed);
+        LAST_SCENE[1].store(render[1], Relaxed);
+    }
+    if output[0] > 0 && output[1] > 0 {
+        LAST_OUTPUT[0].store(output[0], Relaxed);
+        LAST_OUTPUT[1].store(output[1], Relaxed);
+    }
+}
+
+pub(crate) fn last_scene() -> Option<[u32; 2]> {
+    let w = LAST_SCENE[0].load(Relaxed);
+    let h = LAST_SCENE[1].load(Relaxed);
+    (w > 0 && h > 0).then_some([w, h])
+}
+
+pub(crate) fn last_output() -> Option<[u32; 2]> {
+    let w = LAST_OUTPUT[0].load(Relaxed);
+    let h = LAST_OUTPUT[1].load(Relaxed);
+    (w > 0 && h > 0).then_some([w, h])
+}
 
 struct Live {
     swap_chain_context: Box<Context>,
@@ -399,13 +425,20 @@ pub(crate) fn asked_from_env() -> bool {
 }
 
 /// Desired frame generation multiplier (`VICTORY_FRAMEGEN_X`; default `2`
-/// when `VICTORY_FSR_FRAMEGEN=1`, `0` disables generation).
-fn wanted_multiplier() -> u32 {
+/// when `VICTORY_FSR_FRAMEGEN=1`, `0` disables generation, `3`..=`6` selects
+/// HelixSR-FG multi-frame generation).
+pub(crate) fn wanted_multiplier() -> u32 {
     static MULT: OnceLock<u32> = OnceLock::new();
     *MULT.get_or_init(|| match std::env::var("VICTORY_FRAMEGEN_X") {
-        Ok(v) => v.trim().parse::<u32>().unwrap_or(2),
+        Ok(v) => v.trim().parse::<u32>().unwrap_or(2).min(6),
         Err(_) => 2,
     })
+}
+
+/// Whether HelixSR-FG multi-frame generation owns presentation instead of AMD's
+/// 2x-only FidelityFX swapchain wrapper.
+pub(crate) fn using_helixsr_fg() -> bool {
+    asked_from_env() && wanted_multiplier() >= 2 && crate::helixsr_fg::loaded()
 }
 
 /// Resolves the directory containing `amd_fidelityfx_loader_dx12.dll` and
@@ -431,12 +464,22 @@ pub(crate) fn dir_from_env() -> PathBuf {
     }
 }
 
-/// Loads AMD's signed FidelityFX loader + frame generation DLLs once if
-/// `VICTORY_FSR_FRAMEGEN=1` is set.
+/// Loads Frame Generation libraries once if `VICTORY_FSR_FRAMEGEN=1` is set:
+/// prefers HelixSR-FG (2x–6x Pascal multi-frame generation) when
+/// `VICTORY_FRAMEGEN_X >= 3` or `VICTORY_HELIXSR_FG=1`, and falls back cleanly
+/// to AMD's signed FidelityFX 2x FSR 3.1 swap chain otherwise.
 pub(crate) fn init_from_env() {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
-        if !asked_from_env() || wanted_multiplier() == 0 {
+        let mult = wanted_multiplier();
+        if !asked_from_env() || mult < 2 {
+            return;
+        }
+        if crate::helixsr_fg::init_from_env(mult) {
+            tracing::info!(
+                multiplier = mult,
+                "Multi-Frame Generation: HelixSR-FG active ({mult}x via triple-buffered paced presenter)"
+            );
             return;
         }
         let dir = dir_from_env();
@@ -540,9 +583,9 @@ pub(crate) fn upscaler_name() -> Option<String> {
     UPSCALER_LABEL.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
-/// Whether upscaler dispatches should record depth + motion vectors for FSR FG.
+/// Whether upscaler dispatches should record depth + motion vectors for FG.
 pub(crate) fn noting() -> bool {
-    FFX.get().is_some()
+    FFX.get().is_some() || crate::helixsr_fg::loaded()
 }
 
 /// Records depth, motion vectors, and camera parameters from an upscaler
@@ -580,7 +623,7 @@ pub(crate) fn submitted(id: u64) {
     }
 }
 
-fn fresh_inputs() -> Option<Inputs> {
+pub(crate) fn fresh_inputs() -> Option<Inputs> {
     let latest = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
     let n = latest.as_ref().filter(|n| n.id > PRESENTED_ID.load(Relaxed))?;
     PRESENTED_ID.store(n.id, Relaxed);
@@ -591,9 +634,22 @@ fn fresh_inputs() -> Option<Inputs> {
     })
 }
 
-/// Frames shown per rendered frame: `Some(2)` while FSR 3.1 FG is active.
+/// Frames shown per rendered frame: `Some(3)` (or `2..=6`) while HelixSR-FG is
+/// active, or `Some(2)` while AMD FSR 3.1 FG is active.
 pub(crate) fn shown_per_frame() -> Option<u32> {
+    if let Some(m) = crate::helixsr_fg::active_multiplier() {
+        return Some(m);
+    }
     (SWAP_CHAIN.load(Relaxed) && ON.load(Relaxed)).then_some(2)
+}
+
+/// Short backend name for the Stats Panel & window caption.
+pub(crate) fn panel_fg_label() -> &'static str {
+    if crate::helixsr_fg::active_multiplier().is_some() {
+        "HELIXSR FG"
+    } else {
+        "FSR 3.1 FG"
+    }
 }
 
 /// Creates FidelityFX's frame interpolation swap chain wrapping DXGI for `hwnd`

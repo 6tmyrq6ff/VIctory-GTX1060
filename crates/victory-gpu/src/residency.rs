@@ -7,6 +7,7 @@ const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 static PRESSURED: AtomicBool = AtomicBool::new(false);
 static HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
+static PHYSICAL_FREE: AtomicU64 = AtomicU64::new(0);
 
 fn memory_status() -> Option<MEMORYSTATUSEX> {
     // SAFETY: the API initializes the fields of a correctly sized structure.
@@ -129,7 +130,9 @@ fn next_pressure_for(was: bool, total_phys: u64, physical: u64, commit: u64) -> 
 pub(crate) fn refresh() {
     let Some(status) = memory_status() else { return };
     let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile);
+    PHYSICAL_FREE.store(physical, Ordering::Relaxed);
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
+    crate::ramtrim::second(physical, status.ullTotalPhys);
     let was = pressured();
     let pressure = next_pressure_for(was, status.ullTotalPhys, physical, commit);
     if pressure != was {
@@ -179,7 +182,13 @@ pub(crate) fn host_room_low() -> bool {
     host_texture_idle_ms().is_some()
 }
 
-fn total_physical() -> u64 {
+pub(crate) fn physical_free() -> u64 {
+    memory_status()
+        .map(|s| s.ullAvailPhys)
+        .unwrap_or_else(|| PHYSICAL_FREE.load(Ordering::Relaxed))
+}
+
+pub(crate) fn total_physical() -> u64 {
     static TOTAL: OnceLock<u64> = OnceLock::new();
     *TOTAL.get_or_init(|| memory_status().map_or(0, |s| s.ullTotalPhys))
 }

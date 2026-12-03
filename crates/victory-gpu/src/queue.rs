@@ -454,6 +454,17 @@ pub(crate) fn line_moved() {
     behind::wake();
 }
 
+/// What a present does with what queues still hold (`forces`), for a blocking
+/// fence wait that nothing else moves (`crate::fence`, ported from Darner PR #148).
+#[cfg(windows)]
+pub(crate) fn force_held() {
+    if behind::on() {
+        behind::force();
+    } else if forces() {
+        release_held(true);
+    }
+}
+
 /// This thread does work the line waits for: it does not wait for the line.
 #[cfg(windows)]
 pub(crate) fn no_drain_here() {
@@ -1158,7 +1169,7 @@ const PAGE: u64 = 64 << 10;
 /// one constant page or of unmapped pages). Done at once: every earlier
 /// submission has run.
 extern "system" fn copy_page_mappings(
-    _: This,
+    this: This,
     count: u32,
     batches: *const PageBatch,
     pool: u64,
@@ -1178,13 +1189,17 @@ extern "system" fn copy_page_mappings(
     });
     let mut ok = true;
     let many = crate::resource::many_page_mapper();
+    #[cfg(windows)]
+    let later = crate::resource::later_page_mapper().filter(|_| alias_behind() && !this.is_null());
+    #[cfg(not(windows))]
+    let later: Option<crate::resource::LaterPageMapper> = None;
     let mut gathered: Vec<(u64, u64, u64)> = Vec::new();
-    let mut map = |to: u64, from: u64, len: u64| match many {
-        Some(_) => {
+    let mut map = |to: u64, from: u64, len: u64| match (many, later) {
+        (Some(_), _) | (_, Some(_)) => {
             gathered.push((to, from, len));
             true
         }
-        None => map(to, from, len),
+        _ => map(to, from, len),
     };
     for b in batches.into_iter().flatten() {
         if b.ranges.is_null() {
@@ -1207,6 +1222,18 @@ extern "system" fn copy_page_mappings(
             at += len;
         }
     }
+    #[cfg(windows)]
+    if let Some(later) = later {
+        // What the ranges are to show is looked up here, in the title's call
+        // (it maps other pages into the pool next); the mapping itself is
+        // another thread's.
+        if ok && !gathered.is_empty() {
+            behind::alias_later(this, later(&gathered));
+        }
+    } else if let Some(many) = many {
+        ok &= many(&gathered);
+    }
+    #[cfg(not(windows))]
     if let Some(many) = many {
         ok &= many(&gathered);
     }
@@ -1215,6 +1242,14 @@ extern "system" fn copy_page_mappings(
         ONCE.call_once(|| tracing::warn!(pool = format_args!("{pool:#x}"), "a page mapping failed"));
     }
     S_OK
+}
+
+/// Whether the title's page-mapping copies are done by a thread of ours behind
+/// its call (`VICTORY_ALIAS_LATER=0`: in the call, as before; needs the line of
+/// submissions).
+#[cfg(windows)]
+pub(crate) fn alias_behind() -> bool {
+    line_on() && crate::toggled!("VICTORY_ALIAS_LATER")
 }
 
 extern "system" fn desc(this: This, out: *mut QueueDesc) {

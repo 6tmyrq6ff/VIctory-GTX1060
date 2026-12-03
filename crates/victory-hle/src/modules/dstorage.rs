@@ -629,18 +629,56 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let default_workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let workers = std::env::var("VICTORY_DSTORAGE_WORKERS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(default_workers, |n| n.clamp(1, 32));
+        let priority = std::env::var("VICTORY_DSTORAGE_PRIORITY")
+            .ok()
+            .map(|v| v.trim().to_ascii_lowercase())
+            .unwrap_or_default();
         let started = (0..workers)
             .filter(|i| {
+                let prio = priority.clone();
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .spawn(move || {
+                        apply_worker_priority(&prio);
+                        work(scheduler)
+                    })
                     .is_ok()
             })
             .count();
-        tracing::info!(workers = started, "dstorage: workers");
+        tracing::info!(workers = started, priority = %if priority.is_empty() { "normal" } else { &priority }, "dstorage: workers");
     });
     Some(scheduler)
+}
+
+/// Optionally lowers DirectStorage decompression worker priority
+/// (`VICTORY_DSTORAGE_PRIORITY=below|lowest`) so heavy streaming bursts
+/// during cutscene-to-gameplay transitions do not starve the render and
+/// submission threads on 6-core CPUs.
+fn apply_worker_priority(mode: &str) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_LOWEST,
+        };
+        let level = match mode {
+            "below" | "below_normal" => Some(THREAD_PRIORITY_BELOW_NORMAL),
+            "lowest" => Some(THREAD_PRIORITY_LOWEST),
+            _ => None,
+        };
+        if let Some(level) = level {
+            // SAFETY: setting priority on the current worker thread.
+            unsafe {
+                SetThreadPriority(GetCurrentThread(), level);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = mode;
 }
 
 impl Scheduler {

@@ -41,6 +41,7 @@ const PARAMETER: u32 = 6;
 // Description types.
 const CREATE_UPSCALE: u64 = 0x1_0000;
 const DISPATCH_UPSCALE: u64 = 0x1_0001;
+const GET_JITTER_PHASE_COUNT: u64 = 0x1_0004;
 const CONSOLE_BACKEND: u64 = 0x100_0002;
 const HOST_BACKEND: u64 = 2;
 const GET_VERSIONS: u64 = 4;
@@ -102,6 +103,7 @@ const _: () = assert!(size_of::<DispatchUpscale>() == 0x1b0);
 
 /// The versions a backend offers: count in and out, ids, names.
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct GetVersions {
     header: Header,
     create_kind: u64,
@@ -109,6 +111,40 @@ struct GetVersions {
     count: *mut u64,
     ids: *mut u64,
     names: *mut *const c_char,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MemoryUsageWithDevice {
+    header: Header,
+    device: *mut c_void,
+    max_render: [u32; 2],
+    max_output: [u32; 2],
+    flags: u32,
+    usage: *mut c_void,
+}
+
+/// `ffxQueryDescUpscaleGetJitterPhaseCount` (`0x1_0004`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GetJitterPhaseCount {
+    header: Header,
+    render_width: u32,
+    display_width: u32,
+    out_phase_count: *mut i32,
+}
+
+const _: () = assert!(size_of::<GetJitterPhaseCount>() == 0x20);
+
+/// AMD FSR's Halton jitter phase count formula: `ceil(8 * (display / render)^2)`,
+/// clamped to `[1, 256]` so the title's modulo/division at `+0x28f03e8` can never
+/// divide by zero under custom `VICTORY_FFX_SCALE` presets (`balanced`, `0.5`, etc.).
+fn fallback_jitter_phase_count(render_width: u32, display_width: u32) -> i32 {
+    if render_width == 0 || display_width == 0 {
+        return 16;
+    }
+    let ratio = f64::from(display_width) / f64::from(render_width);
+    (8.0 * ratio * ratio).ceil().clamp(1.0, 256.0) as i32
 }
 
 #[repr(C)]
@@ -505,17 +541,50 @@ extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     }
     // SAFETY: the title passes a description.
     let kind = unsafe { (*desc).kind };
-    // These carry the console device.
-    if kind == GET_VERSIONS || kind == MEMORY_USAGE_WITH_DEVICE {
-        once!(
-            warn,
-            kind = format_args!("{kind:#x}"),
-            "FidelityFX: a query naming a device was refused"
-        );
-        return PARAMETER;
+    // Substitute the host D3D12 device for device-bearing queries (matching ReVIctory).
+    if kind == GET_VERSIONS {
+        // SAFETY: description header identifies `GetVersions`.
+        let mut query = unsafe { *desc.cast::<GetVersions>() };
+        query.device = host.device.as_raw();
+        // SAFETY: host query with host device; writes into title's output pointers.
+        return unsafe { (host.query)(context, &mut query.header) };
+    }
+    if kind == MEMORY_USAGE_WITH_DEVICE {
+        // SAFETY: description header identifies `MemoryUsageWithDevice`.
+        let mut query = unsafe { *desc.cast::<MemoryUsageWithDevice>() };
+        query.device = host.device.as_raw();
+        // SAFETY: host query with host device; writes into title's output pointer.
+        return unsafe { (host.query)(context, &mut query.header) };
     }
     // SAFETY: as above.
-    unsafe { (host.query)(context, desc) }
+    let code = unsafe { (host.query)(context, desc) };
+    if kind == GET_JITTER_PHASE_COUNT {
+        // Guard against a zero/invalid phase count (e.g. under custom
+        // `VICTORY_FFX_SCALE=balanced` / `0.5`, preventing the divide-by-zero
+        // at title `+0x28f03e8`).
+        // SAFETY: description header identifies `GetJitterPhaseCount`.
+        let query = unsafe { &*desc.cast::<GetJitterPhaseCount>() };
+        if !query.out_phase_count.is_null() {
+            // SAFETY: non-null out pointer provided by the title.
+            let got = unsafe { *query.out_phase_count };
+            if code != OK || got <= 0 {
+                let phases = fallback_jitter_phase_count(query.render_width, query.display_width);
+                // SAFETY: non-null out pointer provided by the title.
+                unsafe { *query.out_phase_count = phases };
+                once!(
+                    warn,
+                    code,
+                    got,
+                    render_width = query.render_width,
+                    display_width = query.display_width,
+                    phases,
+                    "FidelityFX: guarded zero/failed jitter phase count query"
+                );
+                return OK;
+            }
+        }
+    }
+    code
 }
 
 extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
@@ -821,11 +890,21 @@ mod tests {
         eprintln!("FidelityFX host GPU versions ({}): {versions}", Path::new(&dir).display());
     }
 
+    #[test]
+    fn jitter_phase_count_fallback_is_never_zero() {
+        assert_eq!(fallback_jitter_phase_count(1280, 1920), 18); // Quality 1.5x
+        assert_eq!(fallback_jitter_phase_count(1130, 1920), 24); // Balanced 1.7x
+        assert_eq!(fallback_jitter_phase_count(960, 1920), 32);  // Performance 2.0x
+        assert_eq!(fallback_jitter_phase_count(1920, 1920), 8);  // Native 1.0x
+        assert_eq!(fallback_jitter_phase_count(0, 1920), 16);
+        assert_eq!(fallback_jitter_phase_count(1130, 0), 16);
+    }
+
     /// Live GPU end-to-end test: when `VICTORY_FIDELITYFX_DIR` points to
-    /// HelixSR's `HLX FSR 4` DLL, creates a real 720p->1080p FSR 4.1.2 context
-    /// on the live host GPU, dispatches two frames under the D3D12 Debug Layer
-    /// (reset + steady state), waits for GPU completion, and verifies zero
-    /// device removal.
+    /// HelixSR's `HLX FSR 4` DLL, creates a real Balanced (`1130x636 -> 1920x1080`)
+    /// FSR 4.1.2 context on the live host GPU, queries jitter phase count,
+    /// dispatches two frames under the D3D12 Debug Layer (reset + steady state),
+    /// waits for GPU completion, and verifies zero device removal.
     #[test]
     fn hlx_fsr4_creates_and_dispatches_on_gpu() {
         use windows::Win32::Graphics::Direct3D12::*;
@@ -838,6 +917,11 @@ mod tests {
             eprintln!("skipping HLX FSR 4 dispatch check (versions: {versions})");
             return;
         };
+        for (label, rw, rh, sharp) in [
+            ("Balanced", 1130u32, 636u32, 0.0f32),
+            ("Native 1080p", 1920u32, 1080u32, 0.25f32),
+        ] {
+        let (dw, dh) = (1920u32, 1080u32);
         let mut chosen = OverrideVersion {
             header: Header { kind: OVERRIDE_VERSION, next: null_mut() },
             id: hlx_id,
@@ -850,14 +934,14 @@ mod tests {
             header: Header { kind: CREATE_UPSCALE, next: &raw mut backend.header },
             // HIGH_DYNAMIC_RANGE | DEPTH_INFINITE | DEPTH_INVERTED | MV_JITTER_CANCEL
             flags: 0x1d,
-            max_render: [1280, 720],
-            max_output: [1920, 1080],
+            max_render: [rw, rh],
+            max_output: [dw, dh],
             message: 0,
         };
         let mut ctx: *mut c_void = null_mut();
         // SAFETY: valid D3D12 device and live CreateUpscale chain.
         let code = unsafe { (host.create)(&raw mut ctx, &raw mut create.header, null()) };
-        assert_eq!(code, OK, "HLX FSR 4 ffxCreateContext failed with code {code}");
+        assert_eq!(code, OK, "HLX FSR 4 {label} ffxCreateContext failed with code {code}");
         assert!(!ctx.is_null());
         let mut prov = ProviderVersion {
             header: Header { kind: GET_PROVIDER_VERSION, next: null_mut() },
@@ -869,8 +953,20 @@ mod tests {
         let pname = (!prov.name.is_null())
             .then(|| unsafe { CStr::from_ptr(prov.name) }.to_string_lossy().into_owned())
             .unwrap_or_default();
-        eprintln!("HLX FSR 4 live context created: provider={pname} id={:#x}", prov.id);
+        eprintln!("HLX FSR 4 {label} live context created: provider={pname} id={:#x} ({rw}x{rh} -> {dw}x{dh})", prov.id);
         assert!(pname.contains("HLX") || pname.contains("4.1"), "unexpected provider: {pname}");
+
+        let mut phase_count = 0i32;
+        let mut jitter_q = GetJitterPhaseCount {
+            header: Header { kind: GET_JITTER_PHASE_COUNT, next: null_mut() },
+            render_width: rw,
+            display_width: dw,
+            out_phase_count: &raw mut phase_count,
+        };
+        // SAFETY: querying jitter phase count on live context.
+        let jcode = unsafe { (host.query)(&raw mut ctx, &raw mut jitter_q.header) };
+        eprintln!("HLX FSR 4 {label} jitter phase query: code={jcode} phases={phase_count}");
+        assert!(jcode == OK && phase_count > 0, "unexpected jitter phase response: code={jcode} phases={phase_count}");
 
         let make_tex = |w: u64, h: u32, fmt: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS, init: D3D12_RESOURCE_STATES| {
             let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
@@ -895,10 +991,10 @@ mod tests {
             }
             res.expect("texture")
         };
-        let color = make_tex(1280, 720, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        let depth = make_tex(1280, 720, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        let motion = make_tex(1280, 720, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        let output = make_tex(1920, 1080, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        let color = make_tex(u64::from(rw), rh, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        let depth = make_tex(u64::from(rw), rh, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        let motion = make_tex(u64::from(rw), rh, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        let output = make_tex(u64::from(dw), dh, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         let mk_res = |tex: &ID3D12Resource, ffx_fmt: u32, w: u32, h: u32, usage: u32, state: u32| Resource {
             resource: tex.as_raw(),
             description: [2, ffx_fmt, w, h, 1, 1, 0, usage],
@@ -907,14 +1003,14 @@ mod tests {
         let empty = Resource { resource: null_mut(), description: [0; 8], state: 1 };
         // FFX surface formats: RGBA16F=3, R32F=13, RG16F=14.
         let mut rest = [0u32; 18];
-        rest[2] = (-1280.0f32).to_bits();
-        rest[3] = (-720.0f32).to_bits();
-        rest[4] = 1280;
-        rest[5] = 720;
-        rest[6] = 1920;
-        rest[7] = 1080;
-        rest[8] = 0; // native FSR 4 sharpening off (matches GTA VI)
-        rest[9] = 0.0f32.to_bits();
+        rest[2] = (-(rw as f32)).to_bits();
+        rest[3] = (-(rh as f32)).to_bits();
+        rest[4] = rw;
+        rest[5] = rh;
+        rest[6] = dw;
+        rest[7] = dh;
+        rest[8] = u32::from(sharp > 0.0);
+        rest[9] = sharp.to_bits();
         rest[10] = 16.667f32.to_bits();
         rest[11] = 1.0f32.to_bits();
         rest[12] = 1; // reset on first frame
@@ -944,19 +1040,19 @@ mod tests {
                     header: Header { kind: DISPATCH_UPSCALE, next: null_mut() },
                     list: list.as_raw(),
                     resources: [
-                        mk_res(&color, 3, 1280, 720, 0, 0x4),
-                        mk_res(&depth, 13, 1280, 720, 0, 0x4),
-                        mk_res(&motion, 14, 1280, 720, 0, 0x4),
+                        mk_res(&color, 3, rw, rh, 0, 0x4),
+                        mk_res(&depth, 13, rw, rh, 0, 0x4),
+                        mk_res(&motion, 14, rw, rh, 0, 0x4),
                         empty,
                         empty,
                         empty,
-                        mk_res(&output, 3, 1920, 1080, 2, 0x2),
+                        mk_res(&output, 3, dw, dh, 2, 0x2),
                     ],
                     rest,
                 };
                 let t0 = std::time::Instant::now();
                 let dcode = (host.dispatch)(&raw mut ctx, &raw mut disp.header);
-                assert_eq!(dcode, OK, "HLX FSR 4 ffxDispatch step {step} failed with code {dcode}");
+                assert_eq!(dcode, OK, "HLX FSR 4 {label} ffxDispatch step {step} failed with code {dcode}");
                 list.Close().expect("close");
                 let cmd = [Some(list.cast::<ID3D12CommandList>().expect("cast"))];
                 queue.ExecuteCommandLists(&cmd);
@@ -964,10 +1060,11 @@ mod tests {
                 while fence.GetCompletedValue() < step {
                     std::thread::yield_now();
                 }
-                eprintln!("HLX FSR 4 step {step} (reset={reset_flag}) completed in {:.2} ms", t0.elapsed().as_secs_f64() * 1e3);
+                eprintln!("HLX FSR 4 {label} step {step} (reset={reset_flag}, sharp={sharp}) completed in {:.2} ms", t0.elapsed().as_secs_f64() * 1e3);
             }
-            assert!(host.device.GetDeviceRemovedReason().is_ok(), "device removed during HLX FSR 4 dispatch");
+            assert!(host.device.GetDeviceRemovedReason().is_ok(), "device removed during HLX FSR 4 {label} dispatch");
             let _ = (host.destroy)(&raw mut ctx, null());
+        }
         }
     }
 }

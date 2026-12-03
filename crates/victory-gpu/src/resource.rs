@@ -1000,6 +1000,23 @@ pub(crate) fn many_page_mapper() -> Option<ManyPageMapper> {
     MANY_PAGE_MAPPER.get().copied()
 }
 
+/// As a [`ManyPageMapper`], in two steps: the call looks up what the ranges are
+/// to show (the pages their sources show now) and hands back the mapping
+/// itself, to be done once, later and on another thread
+/// (`crate::queue::alias_behind`).
+pub type LaterPageMapper = fn(&[(u64, u64, u64)]) -> Box<dyn FnOnce() -> bool + Send>;
+
+static LATER_PAGE_MAPPER: std::sync::OnceLock<LaterPageMapper> = std::sync::OnceLock::new();
+
+/// Sets what maps pages behind the title's call. Called once, by `victory-hle`.
+pub fn use_later_page_mapper(mapper: LaterPageMapper) {
+    let _ = LATER_PAGE_MAPPER.set(mapper);
+}
+
+pub(crate) fn later_page_mapper() -> Option<LaterPageMapper> {
+    LATER_PAGE_MAPPER.get().copied()
+}
+
 pub(crate) fn page_mapper() -> Option<PageMapper> {
     PAGE_MAPPER.get().copied()
 }
@@ -1478,9 +1495,121 @@ pub(crate) static KINDS: [std::sync::atomic::AtomicU64; 7] =
 static TEXTURES: std::sync::Mutex<std::collections::BTreeSet<usize>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 
+/// Threads that wait for [`TEXTURES`] ([`in_parts`] lets them have it first;
+/// ported from `ReVIctory` `ef9f0bc3`).
+#[cfg(windows)]
+static TEXTURES_WANTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 #[cfg(windows)]
 fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize>> {
-    TEXTURES.lock().unwrap_or_else(|e| e.into_inner())
+    held_counted(&TEXTURES, &TEXTURES_WANTED)
+}
+
+/// `table` locked, this thread counted in `wanted` while it waits for it.
+#[cfg(windows)]
+fn held_counted<'a, T>(
+    table: &'a std::sync::Mutex<T>,
+    wanted: &std::sync::atomic::AtomicU32,
+) -> std::sync::MutexGuard<'a, T> {
+    use std::sync::atomic::Ordering::SeqCst;
+    match table.try_lock() {
+        Ok(held) => held,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            wanted.fetch_add(1, SeqCst);
+            let held = table.lock().unwrap_or_else(|e| e.into_inner());
+            wanted.fetch_sub(1, SeqCst);
+            held
+        }
+    }
+}
+
+/// Whether a walk over [`TEXTURES`] yields its lock every 64 textures / 100 us
+/// (`VICTORY_TABLE_PARTS`, on; `0`: held for the whole walk, as before).
+/// Eliminates 34-119 ms freezes on the main thread and list translators during
+/// periodic sweeps and world streaming (`ReVIctory` `ef9f0bc3`).
+#[cfg(windows)]
+fn table_parts() -> bool {
+    crate::toggled!("VICTORY_TABLE_PARTS")
+}
+
+#[cfg(windows)]
+const PART_FOR: std::time::Duration = std::time::Duration::from_micros(100);
+#[cfg(windows)]
+const PART_OF: usize = 64;
+
+#[cfg(windows)]
+fn in_parts(
+    table: &std::sync::Mutex<std::collections::BTreeSet<usize>>,
+    wanted: &std::sync::atomic::AtomicU32,
+    parts: bool,
+    from: usize,
+    most: usize,
+    mut f: impl FnMut(usize) -> bool,
+) {
+    let mut next = std::ops::Bound::Included(from);
+    let mut left = most;
+    loop {
+        let all = held_counted(table, wanted);
+        let began = std::time::Instant::now();
+        let mut looked = 0;
+        let mut more = false;
+        for &at in all.range((next, std::ops::Bound::Unbounded)) {
+            if left == 0 || !f(at) {
+                return;
+            }
+            left -= 1;
+            looked += 1;
+            next = std::ops::Bound::Excluded(at);
+            if parts && (looked >= PART_OF || began.elapsed() >= PART_FOR) {
+                more = true;
+                break;
+            }
+        }
+        drop(all);
+        if !more {
+            return;
+        }
+        let_in(wanted);
+    }
+}
+
+#[cfg(windows)]
+fn in_parts_of<T>(
+    table: &std::sync::Mutex<std::collections::BTreeSet<usize>>,
+    wanted: &std::sync::atomic::AtomicU32,
+    parts: bool,
+    members: &[T],
+    at: impl Fn(&T) -> usize,
+    mut f: impl FnMut(&T) -> bool,
+) {
+    for part in members.chunks(if parts { PART_OF / 8 } else { members.len().max(1) }) {
+        let all = held_counted(table, wanted);
+        for member in part {
+            if all.contains(&at(member)) && !f(member) {
+                return;
+            }
+        }
+        drop(all);
+        if parts {
+            let_in(wanted);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn let_in(wanted: &std::sync::atomic::AtomicU32) {
+    let began = std::time::Instant::now();
+    while wanted.load(std::sync::atomic::Ordering::SeqCst) > 0
+        && began.elapsed() < std::time::Duration::from_millis(1)
+    {
+        std::thread::yield_now();
+    }
+}
+
+#[cfg(windows)]
+fn each_texture(f: impl FnMut(usize) -> bool) {
+    in_parts(&TEXTURES, &TEXTURES_WANTED, table_parts(), 0, usize::MAX, f);
 }
 
 /// A title texture held alive ([`alias_of`]).
@@ -2191,24 +2320,22 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
     let mut copies: Vec<(usize, ResourceDesc, u64, bool)> = Vec::new();
     // Textures the title fills without a host copy: never one, one let go.
     let mut without = [0u64; 2];
-    {
-        let all = textures();
-        for &at in all.iter() {
-            // SAFETY: as in `let_go_idle`.
-            let r = unsafe { &*(at as *const Resource) };
-            if !fills(&r.desc) {
-                continue;
-            }
-            let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-            match made.as_ref() {
-                Some((host, _)) => copies.push(match &host.tiled {
-                    Some(tiled) => (r.data() as usize, r.desc, tiled.given_bytes(), true),
-                    None => (r.data() as usize, r.desc, host.bytes, false),
-                }),
-                None => without[usize::from(r.host.gone.load(Relaxed))] += 1,
-            }
+    each_texture(|at| {
+        // SAFETY: as in `let_go_idle`.
+        let r = unsafe { &*(at as *const Resource) };
+        if !fills(&r.desc) {
+            return true;
         }
-    }
+        let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        match made.as_ref() {
+            Some((host, _)) => copies.push(match &host.tiled {
+                Some(tiled) => (r.data() as usize, r.desc, tiled.given_bytes(), true),
+                None => (r.data() as usize, r.desc, host.bytes, false),
+            }),
+            None => without[usize::from(r.host.gone.load(Relaxed))] += 1,
+        }
+        true
+    });
     let kinds = KINDS.each_ref().map(|k| k.load(Relaxed));
     let mut since = [0u64; 5];
     for ((slot, now), before) in since.iter_mut().zip([kinds[2], kinds[3], kinds[4], kinds[5], kinds[6]]).zip(&BEFORE) {
@@ -2355,7 +2482,7 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
 /// Every caller uses it at once, within the title's call.
 /// Called before a submission starts, by the thread that submits.
 /// `VICTORY_TEXTURE_SWEEP=0` lets nothing go.
-#[cfg(any(windows, test))]
+#[cfg(test)]
 fn sweep_batch(all: &std::collections::BTreeSet<usize>, from: usize, limit: usize) -> impl Iterator<Item = usize> + '_ {
     // The last batch can end exactly at the final address, or the
     // remaining textures can be released between passes. A cursor with
@@ -2414,18 +2541,21 @@ pub(crate) fn let_go_idle() {
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
-    let all = textures();
+    // A walk that is not in parts holds the table for all of it; what is
+    // chosen and sorted between the two walks holds nothing.
+    let parts = table_parts();
     // With a limit, the longest idle first.
     let mut by_age: Vec<(u64, usize)> = Vec::new();
     if most != u64::MAX {
-        for &at in all.iter() {
+        in_parts(&TEXTURES, &TEXTURES_WANTED, parts, 0, usize::MAX, |at| {
             // SAFETY: as below.
             let r = unsafe { &*(at as *const Resource) };
             let used = r.host.used.load(Relaxed);
             if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, idle_frames) {
                 by_age.push((used & 0xffff_ffff, at));
             }
-        }
+            true
+        });
         by_age.sort_unstable();
     }
     // Without one, while textures are kept for minutes, a part of them at
@@ -2445,9 +2575,9 @@ pub(crate) fn let_go_idle() {
     let from = if part == PART { FROM.load(Relaxed) } else { 0 };
     let mut looked = 0;
     let began = std::time::Instant::now();
-    for at in sweep_batch(&all, from, part).chain(by_age.iter().map(|&(_, at)| at)) {
+    let mut look = |at: usize| -> bool {
         if bytes >= most {
-            break;
+            return false;
         }
         looked += 1;
         if part == PART {
@@ -2459,7 +2589,7 @@ pub(crate) fn let_go_idle() {
         // (Without its lock first: most were used lately or have none.)
         let used = r.host.used.load(Relaxed);
         if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, idle_frames) || crate::texture::host_wrote(at) {
-            continue;
+            return true;
         }
         if host_only {
             let unmapped = r.host.placed.load(Relaxed)
@@ -2467,7 +2597,7 @@ pub(crate) fn let_go_idle() {
                     f.size > 0 && crate::texture::mapped_bytes(r.data().cast_const(), f.size as usize) == 0
                 });
             if !unmapped {
-                continue;
+                return true;
             }
         }
         let gone = {
@@ -2498,7 +2628,21 @@ pub(crate) fn let_go_idle() {
             }
             crate::host::retire(host);
         }
+        true
+    };
+    if part > 0 {
+        let mut saw = 0usize;
+        in_parts(&TEXTURES, &TEXTURES_WANTED, parts, from, part, |at| {
+            saw += 1;
+            look(at)
+        });
+        // A cursor with nothing after it starts again at the first address.
+        if part == PART && from != 0 && saw == 0 {
+            FROM.store(0, Relaxed);
+            in_parts(&TEXTURES, &TEXTURES_WANTED, parts, 0, part, |at| look(at));
+        }
     }
+    in_parts_of(&TEXTURES, &TEXTURES_WANTED, parts, &by_age, |&(_, at)| at, |&(_, at)| look(at));
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
@@ -2534,17 +2678,16 @@ pub(crate) static SWEPT_US: [std::sync::atomic::AtomicU64; 3] = [const { std::sy
 pub(crate) fn targets_census() -> [u64; 12] {
     use std::sync::atomic::Ordering::Relaxed;
     let mut c = [0u64; 12];
-    let all = textures();
-    for &at in all.iter() {
+    each_texture(|at| {
         // SAFETY: as in `let_go_idle`.
         let r = unsafe { &*(at as *const Resource) };
         let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
         let Some((host, twin)) = made.as_ref() else {
-            continue;
+            return true;
         };
         let copied_into = host.filled && crate::texture::host_wrote(at);
         if host.filled && !copied_into {
-            continue;
+            return true;
         }
         let bytes = host.bytes + twin.as_ref().map_or(0, |t| t.colour.bytes);
         let mut add = |i: usize| {
@@ -2553,7 +2696,7 @@ pub(crate) fn targets_census() -> [u64; 12] {
         };
         if copied_into {
             add(8);
-            continue;
+            return true;
         }
         add(0);
         let placed = r.host.placed.load(Relaxed);
@@ -2574,7 +2717,8 @@ pub(crate) fn targets_census() -> [u64; 12] {
         if placed {
             add(10);
         }
-    }
+        true
+    });
     c
 }
 
@@ -2595,8 +2739,7 @@ pub(crate) fn census() -> [u64; 10] {
     const EVERY: u64 = 16;
     let mut count = [0u64; 10];
     let mut placed_filled = 0u64;
-    let all = textures();
-    for &at in all.iter() {
+    each_texture(|at| {
         // SAFETY: as in `let_go_idle`.
         let r = unsafe { &*(at as *const Resource) };
         let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
@@ -2627,7 +2770,8 @@ pub(crate) fn census() -> [u64; 10] {
                 count[3] += footprint(&r.desc).map_or(0, |f| f.size);
             }
         }
-    }
+        true
+    });
     count
 }
 
@@ -3340,6 +3484,39 @@ pub(crate) extern "system" fn create_at_address(
 static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+/// `VICTORY_PLACED_SHARDS` (on unless `0`): a placed texture found before
+/// ([`texture_at`]) is found again in one of [`PLACED_SHARD_COUNT`] tables read
+/// under a shared lock, in front of [`PLACED_TEXTURES`] and its single mutex.
+/// Eliminates the majority of contended list-thread lock waits under `placed_texture`.
+#[cfg(windows)]
+fn placed_shards() -> bool {
+    crate::toggled!("VICTORY_PLACED_SHARDS")
+}
+
+#[cfg(windows)]
+const PLACED_SHARD_COUNT: usize = 64;
+
+#[cfg(windows)]
+type PlacedFound = std::collections::HashMap<(u64, [u32; 14]), usize, std::hash::BuildHasherDefault<crate::host::AddressHash>>;
+
+#[cfg(windows)]
+static PLACED_FOUND: std::sync::LazyLock<Vec<std::sync::RwLock<PlacedFound>>> =
+    std::sync::LazyLock::new(|| (0..PLACED_SHARD_COUNT).map(|_| Default::default()).collect());
+
+#[cfg(windows)]
+fn placed_shard(address: u64, key: &[u32; 14]) -> &'static std::sync::RwLock<PlacedFound> {
+    let mixed = (address ^ (u64::from(key[2]) << 40) ^ (u64::from(key[3]) << 20) ^ u64::from(key[8]))
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    &PLACED_FOUND[(mixed >> 58) as usize % PLACED_SHARD_COUNT]
+}
+
+/// Whether filler twins are counted with [`placed_shards`] on (`VICTORY_PLACED_TWINS=1`).
+#[cfg(windows)]
+fn placed_twins_counted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_TWINS").is_some_and(|v| v == "1"))
+}
+
 /// The placed textures asked for with filler words set, as asked
 /// (address and description): for [`PLACED_TWINS`].
 #[cfg(windows)]
@@ -3441,10 +3618,20 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         key[13] = 0;
     }
     let desc = &key;
+    let shards = placed_shards();
+    if shards
+        && let Some(&r) = placed_shard(address, desc)
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(address, *desc))
+    {
+        return Some(r as This);
+    }
     let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     // How many resources the filler alone would have added (a count for
-    // the log: `placed_filler_twins`).
-    if raw != key {
+    // the log: `placed_filler_twins`). With sharded tables in front, only
+    // when asked (`VICTORY_PLACED_TWINS=1`).
+    if raw != key && (!shards || placed_twins_counted()) {
         let mut seen = PLACED_RAW.lock().unwrap_or_else(|e| e.into_inner());
         if seen.insert((address, raw)) {
             let others = seen.range((address, [0; 14])..=(address, [u32::MAX; 14])).filter(|(_, r)| {
@@ -3458,7 +3645,16 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
             }
         }
     }
+    let found = |r: usize| {
+        if shards {
+            placed_shard(address, desc)
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert((address, *desc), r);
+        }
+    };
     if let Some(&r) = map.get(&(address, *desc)) {
+        found(r);
         return Some(r as This);
     }
     // SAFETY: 56 bytes in the description's layout.
@@ -3480,6 +3676,7 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         return None;
     }
     map.insert((address, *desc), out as usize);
+    found(out as usize);
     crate::texture::placed_in_host_written(address, desc);
     resource(out)
         .host
@@ -5152,5 +5349,98 @@ float4 lit() : SV_Target { return 1.0; }
         crate::texture::BAKING.set(false);
         assert_eq!(bake_mip, 0);
         assert_eq!(bake_base, 0);
+    }
+
+    #[cfg(windows)]
+    type Table = std::sync::Mutex<std::collections::BTreeSet<usize>>;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_walk_in_parts_sees_what_a_walk_sees() {
+        use std::sync::atomic::AtomicU32;
+        let wanted = AtomicU32::new(0);
+        let table: Table = std::sync::Mutex::new((0..1000).map(|n| n * 8).collect());
+        let walk = |parts: bool, from: usize, most: usize, stop: usize| {
+            let mut seen = Vec::new();
+            in_parts(&table, &wanted, parts, from, most, |at| {
+                if at == stop {
+                    return false;
+                }
+                seen.push(at);
+                true
+            });
+            seen
+        };
+        for (from, most, stop) in [
+            (0, usize::MAX, 1),
+            (9, 300, 1),
+            (0, 0, 1),
+            (0, 64, 1),
+            (8, usize::MAX, 4000),
+            (8000, 5, 1),
+        ] {
+            assert_eq!(
+                walk(true, from, most, stop),
+                walk(false, from, most, stop),
+                "from {from}, {most}, until {stop}"
+            );
+        }
+        assert_eq!(walk(true, 0, usize::MAX, 1).len(), 1000);
+        let members: Vec<usize> = (0..100).map(|n| n * 4).collect();
+        for parts in [false, true] {
+            let mut seen = Vec::new();
+            in_parts_of(&table, &wanted, parts, &members, |&at| at, |&at| {
+                seen.push(at);
+                at < 160
+            });
+            assert_eq!(seen, (0..=20).map(|n| n * 8).collect::<Vec<_>>());
+        }
+        in_parts_of(&table, &wanted, false, &[0usize; 0], |&at| at, |_| panic!("none"));
+        let empty: Table = Default::default();
+        in_parts(&empty, &wanted, true, 0, usize::MAX, |_| panic!("none"));
+        assert_eq!(wanted.into_inner(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn those_that_wait_have_the_table_between_the_parts() {
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::*};
+        use std::time::{Duration, Instant};
+        let longest = |parts: bool| {
+            let table: Table = std::sync::Mutex::new((0..2000).collect());
+            let wanted = AtomicU32::new(0);
+            let (begun, over) = (AtomicBool::new(false), AtomicBool::new(false));
+            std::thread::scope(|s| {
+                let waiter = s.spawn(|| {
+                    while !begun.load(Acquire) {
+                        std::hint::spin_loop();
+                    }
+                    let (mut longest, mut times) = (Duration::ZERO, 0);
+                    while !over.load(Acquire) {
+                        let began = Instant::now();
+                        drop(held_counted(&table, &wanted));
+                        longest = longest.max(began.elapsed());
+                        times += 1;
+                        std::thread::sleep(Duration::from_micros(200));
+                    }
+                    (longest, times)
+                });
+                in_parts(&table, &wanted, parts, 0, usize::MAX, |_| {
+                    begun.store(true, Release);
+                    let until = Instant::now() + Duration::from_micros(50);
+                    while Instant::now() < until {
+                        std::hint::spin_loop();
+                    }
+                    true
+                });
+                over.store(true, Release);
+                waiter.join().unwrap()
+            })
+        };
+        let (whole, _) = longest(false);
+        assert!(whole >= Duration::from_millis(60), "waited for the whole walk: {whole:?}");
+        let (least, times) = (0..5).map(|_| longest(true)).min().expect("runs");
+        assert!(least < Duration::from_millis(30), "waited for a part: {least:?}");
+        assert!(times > 5, "{times} times during the walk");
     }
 }

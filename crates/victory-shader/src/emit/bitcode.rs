@@ -108,6 +108,9 @@ pub(crate) enum Cast {
     FpToSi = 4,
     UiToFp = 5,
     SiToFp = 6,
+    /// 32- to 64-bit float: a plain double operation, unlike the integer conversions to
+    /// doubles (which need the double extensions flag).
+    FpExt = 8,
     Bitcast = 11,
 }
 
@@ -322,6 +325,17 @@ impl Module {
                 Const::Int(x) => Some(x),
                 _ => None,
             },
+            _ => None,
+        }
+    }
+
+    /// `x`, if `v` is the negation `0 - x` made here; `None` for anything else.
+    pub fn negated(&self, v: V) -> Option<V> {
+        let V::Inst(i) = v else {
+            return None;
+        };
+        match self.insts[i as usize].op {
+            Op::Bin(Bin::Sub, zero, x) if self.int_value(zero) == Some(0) => Some(x),
             _ => None,
         }
     }

@@ -117,11 +117,26 @@ const MOST: usize = 12288;
 /// them.
 #[derive(Clone)]
 pub(super) enum FillTo {
-    /// A descriptor slot that shows the fill's memory, and nothing else does
-    /// (title heap, slot): it is made to show our buffer instead.
-    Slot(usize, u32),
+    /// The first descriptor stays in the step until a second descriptor needs the same bytes.
+    One((usize, u32)),
+    /// The descriptor slots that show the fill's memory, and nothing else
+    /// does (title heap, slot): they are made to show our buffer instead.
+    /// More than one when the list asked for the same bytes again
+    /// (`VICTORY_CONSTANTS_ONCE`, [`super::HostList::constants`]).
+    Slots(Vec<(usize, u32)>),
     /// A buffer the card can write, filled from its beginning.
     Buffer(ID3D12Resource),
+}
+
+impl FillTo {
+    pub(super) fn add_slot(&mut self, slot: (usize, u32)) -> bool {
+        match self {
+            Self::One(first) => *self = Self::Slots(vec![*first, slot]),
+            Self::Slots(slots) => slots.push(slot),
+            Self::Buffer(_) => return false,
+        }
+        true
+    }
 }
 
 /// Title memory something in the air writes: the host copy it goes through
@@ -537,6 +552,19 @@ enum To {
     Buffer(ID3D12Resource),
 }
 
+/// Where the card puts a fill's bytes (`None`: it does not take the fill):
+/// one op for each slot that shows them, all at the same place in the
+/// buffer between, so the bytes are read once.
+fn fill_tos(to: Option<FillTo>) -> Option<Vec<To>> {
+    Some(match to? {
+        FillTo::One((heap, index)) => vec![To::Slot(heap, index)],
+        FillTo::Slots(slots) => {
+            slots.into_iter().map(|(heap, index)| To::Slot(heap, index)).collect()
+        }
+        FillTo::Buffer(buffer) => vec![To::Buffer(buffer)],
+    })
+}
+
 /// Records a level of what [`stage`] describes into `list` (open): `reads`
 /// are copied into `between` (source, offset in it, offset in `between`,
 /// bytes), then `writes` out of it (destination, offset in it, offset in
@@ -688,6 +716,33 @@ impl Host {
 
     fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList]) -> Result<Option<Taken>, &'static str> {
         let mut spent = crate::timeline::span("steps on the card: chosen");
+        // Ported from Darner `8b04e88`: if `take_steps` succeeds, `Host::submit`
+        // skips `late_blocked`, so refuse here whenever a `Step::Placed` copy
+        // would read a flight-written source on the CPU (`Waits::Yes`) or leave
+        // its destination unread on the CPU (`Waits::ForReaders`).
+        if stage() >= 2 {
+            let mut for_readers = Vec::new();
+            for list in runs {
+                for step in &list.deferred().copies {
+                    if let Step::Placed(p) = step {
+                        match p.waits(written) {
+                            place::Waits::Yes => {
+                                return Err(
+                                    "a copy at its place takes its source on the CPU where flights may write",
+                                );
+                            }
+                            place::Waits::ForReaders => {
+                                for_readers.push((p.dst, p.dst + p.len));
+                            }
+                            place::Waits::No => {}
+                        }
+                    }
+                }
+            }
+            if !for_readers.is_empty() && place::read_by(runs, for_readers) {
+                return Err("a copy at its place is read on the CPU while flights may write");
+            }
+        }
         let (does, steps) = does_of(written, runs);
         let chosen = plan(&does, stage(), placed_order(), &mut None)?;
         if chosen.is_empty() {
@@ -746,7 +801,7 @@ impl Host {
                     at
                 }
             };
-            let to = match does[i] {
+            let tos = match does[i] {
                 Does::Copy { .. } => {
                     let to = holder(&writers, dst, dst + len)?;
                     if elsewhere(&does, Arc::as_ptr(&to) as usize, dst, dst + len) {
@@ -764,21 +819,28 @@ impl Host {
                         copy: true,
                     });
                     held.clear();
-                    To::Copy(to, dst)
+                    vec![To::Copy(to, dst)]
                 }
                 _ => match fill_to(runs, steps[i]) {
-                    Some(FillTo::Slot(heap, index)) => To::Slot(heap, index),
-                    Some(FillTo::Buffer(buffer)) => To::Buffer(buffer),
-                    None => continue,
+                    Some(FillTo::One((heap, index))) => {
+                        ops.push(Op { from: (from, src), len, at, level, to: To::Slot(heap, index) });
+                        continue;
+                    }
+                    to => match fill_tos(to) {
+                        Some(tos) => tos,
+                        None => continue,
+                    },
                 },
             };
-            ops.push(Op {
-                from: (from, src),
-                len,
-                at,
-                level,
-                to,
-            });
+            for to in tos {
+                ops.push(Op {
+                    from: (from.clone(), src),
+                    len,
+                    at,
+                    level,
+                    to,
+                });
+            }
         }
         spent.next("steps on the card: the list");
         let Some(own) = self.own_list() else {
@@ -939,6 +1001,23 @@ pub(super) fn log(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_single_slot_expands_in_order_only_when_its_fill_is_shared() {
+        let mut fill = FillTo::One((3, 14));
+        let Some(first) = fill_tos(Some(fill.clone())) else { panic!("missing first slot") };
+        assert!(matches!(first.as_slice(), [To::Slot(3, 14)]));
+        assert!(fill.add_slot((3, 20)));
+        assert!(fill.add_slot((7, 2)));
+        let Some(tos) = fill_tos(Some(fill)) else { panic!("missing expanded slots") };
+        assert!(matches!(tos.as_slice(), [To::Slot(3, 14), To::Slot(3, 20), To::Slot(7, 2)]));
+    }
+
+    #[test]
+    fn a_fill_shown_by_several_slots_points_every_one_at_its_bytes() {
+        let tos = fill_tos(Some(FillTo::Slots(vec![(7, 1), (7, 2), (9, 1)]))).expect("taken");
+        assert!(matches!(tos.as_slice(), [To::Slot(7, 1), To::Slot(7, 2), To::Slot(9, 1)]));
+    }
 
     fn copy(dst: usize, src: usize, len: usize, asked: bool) -> Does {
         Does::Copy { dst, src, len, asked }

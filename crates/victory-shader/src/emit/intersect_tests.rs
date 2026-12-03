@@ -701,3 +701,32 @@ fn a_structure_that_returns_triangle_ids_is_refused_by_name() {
         other => panic!("{:?}", other.map(|_| ())),
     }
 }
+
+#[test]
+fn a_node_test_that_misses_every_node_asks_nothing_of_title_memory() {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            super::lower::intersect::TEST_MISS.set(false);
+            super::lower::intersect::OCCLUSION.set(false);
+        }
+    }
+    for occlusion in [false, true] {
+        for wide in [true, false] {
+            let _reset = Reset;
+            super::lower::intersect::TEST_MISS.set(true);
+            super::lower::intersect::OCCLUSION.set(occlusion);
+            let (shader, _) = build(wide, WHOLE).expect("lowers with every node missed");
+            assert!(
+                !shader.root_srvs.contains(&super::SLOT_MEMORY),
+                "wide={wide} occlusion={occlusion}: unexpected directory load"
+            );
+            assert!(
+                !shader.root_uavs.contains(&super::SLOT_FAULTS),
+                "wide={wide} occlusion={occlusion}: unexpected fault note"
+            );
+        }
+    }
+    assert!(super::lower::intersect::occlusion_program(b"xxxCS_RaytraceShadows_Mixedyyy"));
+    assert!(!super::lower::intersect::occlusion_program(b"CS_DiffuseGI_Trace"));
+}

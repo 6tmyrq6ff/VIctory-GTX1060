@@ -9,6 +9,9 @@ publish.workspace = true
 
 [dependencies]
 blake3.workspace = true
+# mimalloc (MIT) as the global allocator instead of the Windows heap (ported from Darner).
+mimalloc = { version = "0.1.52", default-features = false }
+tempfile.workspace = true
 zlib-rs.workspace = true
 tracing.workspace = true
 anyhow.workspace = true
@@ -18,9 +21,6 @@ victory-shader.workspace = true
 
 [build-dependencies]
 blake3.workspace = true
-
-[dev-dependencies]
-tempfile.workspace = true
 
 [features]
 # Debugging switches (frame capture, the host debug layer, per-draw data).

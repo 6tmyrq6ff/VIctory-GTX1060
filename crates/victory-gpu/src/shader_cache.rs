@@ -14,7 +14,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use victory_pipeline::{Cache, Converter};
-use victory_shader::emit::{HostShader, StaticSampler, UserData};
+use victory_shader::emit::{FormsFor, HostShader, StaticSampler, UserData};
 use victory_shader::resource::RootIndexedView;
 use victory_shader::{HwStage, RootType};
 
@@ -77,11 +77,20 @@ fn build() -> [u8; 32] {
             "VICTORY_MESH_OUTPUT_STRICT",
             "VICTORY_BVH_FENCES",
             "VICTORY_BVH_BOUNDS",
+            "VICTORY_BVH_MISS",
+            "VICTORY_SHADOW_RAYS_LIT",
             "VICTORY_THREAD_TICKET",
             "VICTORY_LOOPS_WAVE",
             "VICTORY_LDS_FIRST_INIT",
+            "VICTORY_LDS_INIT_HOIST",
             "VICTORY_LDS_LOOP_ATOMICS",
             "VICTORY_LDS_BOUNDS",
+            "VICTORY_NAN_EXACT",
+            "VICTORY_PAIRED_LANES",
+            "VICTORY_HOST_FLOAT",
+            "VICTORY_LSHL_ADD_SCC",
+            "VICTORY_CVT_SATURATE",
+            "VICTORY_DIV_FIXUP_ZERO_FIRST",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
@@ -89,6 +98,16 @@ fn build() -> [u8; 32] {
                 bytes.extend_from_slice(value.as_encoded_bytes());
             }
             bytes.push(0);
+        }
+        // Key on effective `bvh_miss()` whenever `VICTORY_BVH_MISS=1` is set,
+        // so enabling `VICTORY_BVH_BUILDER=1` alongside it never reuses miss-only
+        // cached shaders. Ported from Darner.
+        if std::env::var_os("VICTORY_BVH_MISS").is_some_and(|v| v == "1") {
+            bytes.extend_from_slice(if victory_shader::emit::bvh_miss() {
+                b"rays miss every node\0".as_slice()
+            } else {
+                b"rays walk: the builder runs\0".as_slice()
+            });
         }
         // So is whether pixel programs keep the console's early depth test
         // (`VICTORY_EARLY_DEPTH=1`): only while it is on, so that the
@@ -108,6 +127,7 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::constants_raw() {
             bytes.extend_from_slice(b"VICTORY_PORT_CBV=1");
         }
+        bytes.extend_from_slice(&victory_shader::emit::translation_fingerprint());
         bytes
     });
     let mut hash = blake3::Hasher::new();
@@ -138,15 +158,90 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    let forms = forms_for(container);
+    let translate = |c: &[u8]| {
+        victory_shader::emit::with_forms_for(forms, || victory_shader::emit::translate(c))
+            .map_err(|e| e.to_string())
+    };
     let shader = match CACHE.get() {
-        Some(cache) => cached(cache, &build(), container, translate),
+        Some(cache) => cached(cache, &key_for(build(), forms), container, translate),
         None => translate(container),
     }?;
     // Register static samplers into the deterministic cross-process list.
     #[cfg(windows)]
     crate::pipeline::samplers::know(&shader.static_samplers);
     Ok(shader)
+}
+
+/// Parses a comma-separated list of 8..=64 hex shader hash prefixes (`VICTORY_PAIRED_FOR`,
+/// `VICTORY_WAVE_WIDE_FOR`, `VICTORY_LDS_BOUNDS_EXEMPT`).
+fn parse_names(value: Option<&str>) -> (Vec<String>, Vec<String>) {
+    value
+        .unwrap_or_default()
+        .split(',')
+        .map(|h| h.trim().to_ascii_lowercase())
+        .filter(|h| !h.is_empty())
+        .partition(|h| (8..=64).contains(&h.len()) && h.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Cutscene face-network and blend-shape normal programs that address LDS past
+/// their header size (`VICTORY_LDS_BOUNDS_EXEMPT`; default: these 25 shaders,
+/// `0` disables). Without this exemption `VICTORY_LDS_BOUNDS` zeroes their
+/// results so cutscene faces show only eyes and teeth.
+const FACE_PROGRAMS: [&str; 25] = [
+    "38a65783327c30b6", "60c4f9d76c3aed89", "3eed5349508763fb", "25c0eac2493ca478",
+    "f8425d3c03df62a0", "44679bc29abcf17a", "d603b4c3b6505026", "3931481a3e2ff49f",
+    "7031554d409c394f", "e72489e94f2e167a", "e52a6557e730c889", "c41ee78453b1eed8",
+    "fcbb2e25040a325b", "24a83bd1f400880f", "6b1ec09dad51d662", "95efe597345a9e17",
+    "e45172602f6280b6", "0709e8356abd9082", "e4576c6eca0f8ce3", "6831220e1ed5878f",
+    "433e7b2c5496ceea", "7de0f9db96ddd295", "3d65925d7cd4a39a", "7ae4af7c4309b836",
+    "e4a7e088c7780ce8",
+];
+
+fn forms_for(container: &[u8]) -> FormsFor {
+    static NAMED: OnceLock<[Vec<String>; 3]> = OnceLock::new();
+    let [paired, wide, unbounded] = NAMED.get_or_init(|| {
+        ["VICTORY_PAIRED_FOR", "VICTORY_WAVE_WIDE_FOR", "VICTORY_LDS_BOUNDS_EXEMPT"].map(|switch| {
+            let value = std::env::var(switch).ok();
+            let value = match (switch, value) {
+                ("VICTORY_LDS_BOUNDS_EXEMPT", None) => FACE_PROGRAMS.join(","),
+                (_, Some(v)) if v.trim() == "0" => String::new(),
+                (_, v) => v.unwrap_or_default(),
+            };
+            let (named, refused) = parse_names(Some(&value));
+            if !refused.is_empty() {
+                tracing::warn!(switch, ?refused, "not shader hashes (8 to 64 hex digits each): left out");
+            }
+            if !named.is_empty() {
+                tracing::info!(switch, count = named.len(), "per-shader translation form overrides active");
+            }
+            named
+        })
+    });
+    if paired.is_empty() && wide.is_empty() && unbounded.is_empty() {
+        return FormsFor::default();
+    }
+    let hash = blake3::hash(container).to_hex();
+    let is = |names: &[String]| names.iter().any(|h| hash.starts_with(h.as_str()));
+    FormsFor {
+        paired_first: is(paired),
+        wide: is(wide),
+        lds_unbounded: is(unbounded),
+    }
+}
+
+fn key_for(build: [u8; 32], forms: FormsFor) -> [u8; 32] {
+    if forms == FormsFor::default() {
+        return build;
+    }
+    let mut hash = blake3::Hasher::new();
+    hash.update(&build);
+    hash.update(b"forms asked for this program");
+    hash.update(&[u8::from(forms.paired_first), u8::from(forms.wide)]);
+    if forms.lds_unbounded {
+        hash.update(b"lds unbounded");
+    }
+    *hash.finalize().as_bytes()
 }
 
 /// The cache entry's converter: the build and the container in, the
