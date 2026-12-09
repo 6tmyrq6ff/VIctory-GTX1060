@@ -62,6 +62,9 @@ set "VICTORY_WIDE_THREADS=2"
 if /i "%mode%"=="warm" (
   call "%~dp0Play-VIctory-1080Ti.cmd" warm
 ) else (
+  rem DXGI reports this display mode to the title; it does not force the monitor
+  rem refresh rate or prove that every rendering path honors 720p.
+  set "VICTORY_DISPLAY_MODE=1280x720"
   call "%~dp0Play-VIctory-1080Ti.cmd" 720p
 )
 exit /b %errorlevel%
