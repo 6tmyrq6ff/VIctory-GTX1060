@@ -28,9 +28,6 @@ if not exist "%VICTORY_GAME_DIR%\game_scarlett_master.exe" (
 rem Keep cache and derived data outside the repository.
 if not defined VICTORY_CACHE_DIR set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\VIctory\GTX1060-cache"
 
-rem Select the GTX 1060 adapter using the launcher's existing GPU selector.
-if not defined VICTORY_GPU set "VICTORY_GPU=1060"
-
 rem Pascal: keep the compute queue unoccupied.
 set "VICTORY_CARD_AWAKE=0"
 
@@ -61,7 +58,7 @@ set "VICTORY_DSTORAGE_WORKERS=2"
 rem Keep the NVIDIA background shader/pipeline work enabled; Pascal profile.
 set "VICTORY_D3D12_BACKGROUND=1"
 
-echo [VIctory GTX 1060] Mode=%mode% GPU=%VICTORY_GPU% Output=1280x720
+echo [VIctory GTX 1060] Mode=%mode% Output=1280x720
 echo [VIctory GTX 1060] FG=OFF Panel=OFF TargetReserve=%VICTORY_CARD_ROOM_FOR_TARGETS_MB%MB
 echo [VIctory GTX 1060] Threads Thin=%VICTORY_THIN_THREADS% Wide=%VICTORY_WIDE_THREADS%
 
