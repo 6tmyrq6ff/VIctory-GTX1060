@@ -2,9 +2,11 @@
 
 VIctory optimized for the **NVIDIA GeForce GTX 1060 6GB**.
 
-Remember, this requires a **legal copy** of the game!
+Remember, this requires a **legal copy** of the game that you want to play!
 
 ## WORK IN PROGRESS
+Currently reaching 10fps ingame with temporarily black textures.
+Cinematics not fully rendering yet.
 
 ## Credits
 
